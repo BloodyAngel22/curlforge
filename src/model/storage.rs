@@ -22,7 +22,7 @@ use super::secrets::{SecretBackend, SecretError, SecretStoreStatus};
 use super::variable::{VariableDefinition, VariableType, VariableValue};
 
 /// Актуальная версия схемы SQLite.
-pub const LATEST_SCHEMA_VERSION: i32 = 1;
+pub const LATEST_SCHEMA_VERSION: i32 = 2;
 
 /// Предупреждение о проблеме с защищённым хранилищем секретов (без значений секретов).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -144,6 +144,51 @@ const MIGRATIONS: &[(i32, &str, &str)] = &[(
         h_split_size      REAL NOT NULL DEFAULT 560.0
     );
     ",
+), (
+    2,
+    "stage4_execution_history",
+    "
+    CREATE TABLE history_settings (
+        id                   INTEGER PRIMARY KEY CHECK (id = 1),
+        enabled              INTEGER NOT NULL DEFAULT 1,
+        save_bodies          INTEGER NOT NULL DEFAULT 1,
+        max_age_days         INTEGER NULL DEFAULT 30,
+        max_runs_per_request INTEGER NULL DEFAULT 100,
+        max_total_bytes      INTEGER NULL DEFAULT 524288000
+    );
+    INSERT OR IGNORE INTO history_settings (id) VALUES (1);
+
+    CREATE TABLE execution_history (
+        id               TEXT PRIMARY KEY NOT NULL,
+        request_id       TEXT NOT NULL REFERENCES requests(id) ON DELETE CASCADE,
+        profile_id       TEXT NOT NULL,
+        request_name     TEXT NOT NULL,
+        profile_name     TEXT NOT NULL,
+        started_at_ms    INTEGER NOT NULL,
+        finished_at_ms   INTEGER NOT NULL,
+        template         TEXT NOT NULL,
+        variables_json   TEXT NOT NULL,
+        outcome          TEXT NOT NULL CHECK (outcome IN ('success', 'http_error', 'network_error', 'timeout', 'cancelled')),
+        status_code      INTEGER NULL,
+        status_text      TEXT NULL,
+        duration_ms      INTEGER NOT NULL,
+        response_size    INTEGER NOT NULL,
+        stored_body_size INTEGER NOT NULL DEFAULT 0,
+        metadata_bytes   INTEGER NOT NULL DEFAULT 0,
+        headers_json     TEXT NOT NULL,
+        content_type     TEXT NULL,
+        final_url        TEXT NULL,
+        num_redirects    INTEGER NOT NULL DEFAULT 0,
+        curl_exit_code   INTEGER NULL,
+        error_message    TEXT NULL,
+        diagnostics_json TEXT NOT NULL,
+        body_rel_path    TEXT NULL,
+        pinned           INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX idx_history_request_time ON execution_history(request_id, started_at_ms DESC, id DESC);
+    CREATE INDEX idx_history_time ON execution_history(started_at_ms ASC, id ASC);
+    CREATE INDEX idx_history_pinned ON execution_history(pinned, started_at_ms ASC);
+    ",
 )];
 
 /// Вычисляет стандартный путь к файлу базы данных по XDG Base Directory Specification.
@@ -223,26 +268,41 @@ pub struct LoadedMetadata {
 /// Прямой синхронный доступ к SQLite + `SecretBackend`.
 /// Используется напрямую в тестах и внутри выделенного фонового потока приложения.
 pub struct SqliteStorage {
-    conn: Connection,
+    pub(super) conn: Connection,
     secrets: Arc<dyn SecretBackend>,
+    pub(super) history_dir: Option<PathBuf>,
     #[cfg(test)]
-    fail_next_save_tx: bool,
+    pub(super) fail_next_save_tx: bool,
+    #[cfg(test)]
+    pub(super) fail_next_history_tx: bool,
+    #[cfg(test)]
+    pub(super) fail_next_body_write: bool,
 }
 
 impl SqliteStorage {
     /// Открывает (или создаёт) базу данных по указанному пути и выполняет миграции.
     /// Существующий файл никогда не удаляется при ошибке миграции или повреждении.
     pub fn open_at(path: &Path, secrets: Arc<dyn SecretBackend>) -> Result<Self, StorageError> {
-        if let Some(parent) = path.parent() {
+        let history_dir = if let Some(parent) = path.parent() {
             ensure_private_dir(parent)?;
-        }
+            let dir = parent.join("history");
+            ensure_private_dir(&dir)?;
+            Some(dir)
+        } else {
+            None
+        };
         let conn = Connection::open(path)?;
         ensure_private_file(path);
         let mut storage = Self {
             conn,
             secrets,
+            history_dir,
             #[cfg(test)]
             fail_next_save_tx: false,
+            #[cfg(test)]
+            fail_next_history_tx: false,
+            #[cfg(test)]
+            fail_next_body_write: false,
         };
         storage.configure_connection(true)?;
         // Ограничиваем права на возможные вспомогательные файлы WAL/SHM.
@@ -250,6 +310,8 @@ impl SqliteStorage {
         ensure_private_sqlite_sidecars(path);
         storage.run_migrations()?;
         ensure_private_sqlite_sidecars(path);
+        let _ = storage.cleanup_orphan_history_files();
+        let _ = storage.prune_history(super::history::now_unix_ms());
         Ok(storage)
     }
 
@@ -260,8 +322,13 @@ impl SqliteStorage {
         let mut storage = Self {
             conn,
             secrets,
+            history_dir: None,
             #[cfg(test)]
             fail_next_save_tx: false,
+            #[cfg(test)]
+            fail_next_history_tx: false,
+            #[cfg(test)]
+            fail_next_body_write: false,
         };
         storage.configure_connection(false)?;
         storage.run_migrations()?;
@@ -1052,12 +1119,14 @@ impl SqliteStorage {
         Ok((copy, sync))
     }
 
-    /// Удаляет запрос из SQLite и очищает связанные записи в keyring.
+    /// Удаляет запрос из SQLite, удаляет файлы тел его истории и очищает связанные записи в keyring.
     pub fn delete_request(&mut self, id: &RequestId) -> Result<Vec<SecretWarning>, StorageError> {
         let refs = self.collect_request_secret_refs(id)?;
+        let history_files = self.collect_request_history_body_paths(id)?;
         let tx = self.conn.transaction()?;
         tx.execute("DELETE FROM requests WHERE id = ?1", params![id.as_str()])?;
         tx.commit()?;
+        self.remove_history_body_files(&history_files);
         Ok(self.delete_secret_refs(&refs))
     }
 
@@ -1159,19 +1228,21 @@ impl SqliteStorage {
         Ok(())
     }
 
-    /// Удаляет коллекцию вместе со всеми вложенными коллекциями и запросами,
+    /// Удаляет коллекцию вместе со всеми вложенными коллекциями, запросами и их историей,
     /// а затем очищает связанные секреты в keyring.
     pub fn delete_collection(
         &mut self,
         id: &CollectionId,
     ) -> Result<(Vec<RequestId>, Vec<SecretWarning>), StorageError> {
         let (request_ids, secret_refs) = self.collect_collection_subtree_refs(id)?;
+        let history_files = self.collect_collection_history_body_paths(id)?;
         let tx = self.conn.transaction()?;
         tx.execute(
             "DELETE FROM collections WHERE id = ?1",
             params![id.as_str()],
         )?;
         tx.commit()?;
+        self.remove_history_body_files(&history_files);
         let warnings = self.delete_secret_refs(&secret_refs);
         Ok((request_ids, warnings))
     }
@@ -1307,7 +1378,7 @@ fn unix_timestamp() -> i64 {
         .map_or(0, |d| d.as_secs() as i64)
 }
 
-fn ensure_private_dir(path: &Path) -> Result<(), StorageError> {
+pub(super) fn ensure_private_dir(path: &Path) -> Result<(), StorageError> {
     std::fs::create_dir_all(path).map_err(|e| StorageError::Io(e.to_string()))?;
     #[cfg(unix)]
     {
@@ -1318,7 +1389,7 @@ fn ensure_private_dir(path: &Path) -> Result<(), StorageError> {
     Ok(())
 }
 
-fn ensure_private_file(path: &Path) {
+pub(super) fn ensure_private_file(path: &Path) {
     #[cfg(unix)]
     if path.exists() {
         use std::os::unix::fs::PermissionsExt;

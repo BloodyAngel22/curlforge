@@ -1359,7 +1359,11 @@ dependencies = [
  "futures-lite",
  "gpui-kit",
  "oo7",
+ "quick-xml",
  "rusqlite",
+ "serde",
+ "serde_json",
+ "similar",
  "uuid",
 ]
 

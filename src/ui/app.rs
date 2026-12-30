@@ -38,6 +38,7 @@ use crate::model::{
 };
 
 use super::highlighter::curl_highlighter_factory;
+use super::history_view::{HistoryUiState, ResponsePaneMode, render_history_panel};
 use super::response_view::{
     PrettyState, RequestResponseSlot, ResponsePanelUi, ResponseRenderInput, ResponseViewMode,
     TreeState, build_pretty_payload, build_tree_state, render_response_panel,
@@ -98,6 +99,8 @@ pub(super) enum SaveState {
 /// Состояние одного активного HTTP-запроса (одновременно выполняется не более одного).
 struct ActiveExecution {
     request_id: RequestId,
+    history_snapshot: Option<crate::model::history::ExecutionSnapshot>,
+    history_secret_hints: Vec<String>,
     started: Instant,
     elapsed: Duration,
     cancel: crate::model::CancellationHandle,
@@ -113,7 +116,7 @@ enum WorkspaceViewMode {
 }
 
 /// Состояние открытой компактной модальной формы.
-enum ActiveModal {
+pub(super) enum ActiveModal {
     CreateVariable {
         selection_range: Option<Range<usize>>,
         selected_text: String,
@@ -151,6 +154,33 @@ enum ActiveModal {
         name: String,
         subfolder_count: usize,
         request_count: usize,
+        history_count: crate::model::history::HistoryCount,
+    },
+    ConfirmDeleteRequest {
+        request_id: RequestId,
+        name: String,
+        history_count: crate::model::history::HistoryCount,
+    },
+    ConfirmClearHistory {
+        scope: super::app_history::ClearHistoryScope,
+        include_pinned: bool,
+    },
+    ConfirmRestoreSecrets {
+        detail: Box<crate::model::history::HistoryRunDetail>,
+    },
+    ConfirmRestoreNewRequest {
+        detail: Box<crate::model::history::HistoryRunDetail>,
+        reason: String,
+    },
+    HistorySettings {
+        enabled: bool,
+        save_bodies: bool,
+        max_age_input: Entity<InputState>,
+        max_runs_input: Entity<InputState>,
+        max_mib_input: Entity<InputState>,
+        stats: crate::model::history::HistoryStorageStats,
+        error: Option<String>,
+        saving: bool,
     },
     CreateProfile {
         name_input: Entity<InputState>,
@@ -178,14 +208,14 @@ enum ActiveModal {
 /// Основное состояние окна CurlForge.
 pub struct CurlForgeApp {
     pub(super) store: WorkspaceStore,
-    storage: Option<StorageWorker>,
+    pub(super) storage: Option<StorageWorker>,
     storage_init_error: Option<String>,
     secret_status: SecretStoreStatus,
     save_state: SaveState,
     /// Несохранённые и неуспешные запросы, строго индексированные по `RequestId`.
     pending_saves: HashMap<RequestId, PendingRequestEntry>,
     /// Идентификаторы удалённых запросов для отсеивания запоздавших ответов сохранения/загрузки.
-    deleted_request_ids: HashSet<RequestId>,
+    pub(super) deleted_request_ids: HashSet<RequestId>,
     pending_state_dirty: bool,
     state_save_in_flight: bool,
     workspace_state_error: Option<String>,
@@ -219,7 +249,7 @@ pub struct CurlForgeApp {
     var_inputs: HashMap<String, Entity<InputState>>,
     var_subscriptions: HashMap<String, Subscription>,
     var_input_types: HashMap<String, VariableType>,
-    modal: Option<ActiveModal>,
+    pub(super) modal: Option<ActiveModal>,
     copied_recently: bool,
     _copy_reset_task: Option<Task<()>>,
     status_notice: Option<String>,
@@ -232,6 +262,7 @@ pub struct CurlForgeApp {
 
     pub(super) response_slots: HashMap<RequestId, RequestResponseSlot>,
     response_ui: ResponsePanelUi,
+    pub(super) history_ui: HistoryUiState,
     active_execution: Option<ActiveExecution>,
     _view_build_task: Option<Task<()>>,
     _quit_subscription: Subscription,
@@ -574,6 +605,7 @@ impl CurlForgeApp {
             history_capture_gen: 0,
             response_slots: HashMap::new(),
             response_ui,
+            history_ui: HistoryUiState::default(),
             active_execution: None,
             _view_build_task: None,
             _quit_subscription: quit_subscription,
@@ -685,7 +717,7 @@ impl CurlForgeApp {
     }
 
     /// Планирует отложенное сохранение активного запроса (debounce 400 мс).
-    fn schedule_request_autosave(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn schedule_request_autosave(&mut self, cx: &mut Context<Self>) {
         if self.storage.is_none() {
             return;
         }
@@ -1133,7 +1165,7 @@ impl CurlForgeApp {
 
     /// Сохраняет все незавершённые задачи опроса `StorageWorker` и удаляет только готовые.
     /// Удаление незавершённой `gpui::Task` немедленно отменяет её (что оставило бы `in_flight` зависшим).
-    fn push_poll_task(&mut self, task: Task<()>) {
+    pub(super) fn push_poll_task(&mut self, task: Task<()>) {
         self._db_poll_tasks.retain(|t| !t.is_ready());
         self._db_poll_tasks.push(task);
     }
@@ -1146,7 +1178,7 @@ impl CurlForgeApp {
     }
 
     /// Обновляет текст read-only редактора Resolved без затрагивания истории Undo шаблона.
-    fn refresh_resolved_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn refresh_resolved_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let resolved = self
             .store
             .active_request()
@@ -1157,7 +1189,7 @@ impl CurlForgeApp {
     }
 
     /// Показывает загруженный запрос в редакторе и сбрасывает поля переменных.
-    fn apply_active_request_to_ui(
+    pub(super) fn apply_active_request_to_ui(
         &mut self,
         req: Option<RequestTemplate>,
         focus_editor: bool,
@@ -1185,6 +1217,15 @@ impl CurlForgeApp {
         self.suppress_editor_sync = false;
 
         self.response_ui.invalidate_sync();
+        let next_req_id = self.store.active_request_id().cloned();
+        if self.history_ui.loaded_for_request != next_req_id {
+            self.history_ui.reset_for_request(next_req_id.clone());
+            if self.history_ui.pane_mode == ResponsePaneMode::History
+                && let Some(rid) = next_req_id
+            {
+                self.reload_history_list(rid, cx);
+            }
+        }
         self.refresh_resolved_editor(window, cx);
         self.sync_variable_inputs(window, cx);
         self.sync_active_response_editors(window, cx);
@@ -1507,6 +1548,13 @@ impl CurlForgeApp {
         };
         self.store.requests_meta_mut().retain(|r| r.id != id);
         self.response_slots.remove(&id);
+        if matches!(&self.modal, Some(ActiveModal::ConfirmDeleteRequest { request_id, .. }) if request_id == &id)
+        {
+            self.modal = None;
+        }
+        if self.history_ui.loaded_for_request.as_ref() == Some(&id) {
+            self.history_ui.reset_for_request(None);
+        }
 
         if was_active {
             self.load_or_clear_active(next_id, window, cx);
@@ -1610,13 +1658,7 @@ impl CurlForgeApp {
             self.execute_delete_collection(id, window, cx);
             return;
         }
-        self.modal = Some(ActiveModal::ConfirmDeleteCollection {
-            collection_id: id,
-            name: col.name,
-            subfolder_count: sub_count,
-            request_count: req_count,
-        });
-        cx.notify();
+        self.request_delete_collection_async(id, col.name, sub_count, req_count, cx);
     }
 
     fn execute_delete_collection(
@@ -1877,7 +1919,7 @@ impl CurlForgeApp {
     }
 
     /// Создаёт недостающие поля ввода для активных переменных и синхронизирует их значения.
-    fn sync_variable_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn sync_variable_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(active) = self.store.active_request() else {
             self.var_inputs.clear();
             self.var_subscriptions.clear();
@@ -2087,6 +2129,7 @@ impl CurlForgeApp {
             return;
         }
         let request_id = active.id.clone();
+        let history_snapshot = self.capture_execution_snapshot();
         let snapshot = active.snapshot();
         let secret_hints: Vec<String> = snapshot
             .definitions
@@ -2130,6 +2173,7 @@ impl CurlForgeApp {
         let started = Instant::now();
         let cancel = crate::model::CancellationHandle::new();
         let cancel_bg = cancel.clone();
+        let history_secret_hints = prepared.secret_values().to_vec();
         let (tx, rx) = mpsc::channel();
 
         std::thread::spawn(move || {
@@ -2199,6 +2243,8 @@ impl CurlForgeApp {
 
         self.active_execution = Some(ActiveExecution {
             request_id,
+            history_snapshot,
+            history_secret_hints,
             started,
             elapsed: Duration::ZERO,
             cancel,
@@ -2216,19 +2262,34 @@ impl CurlForgeApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self
+        let (history_snapshot, history_secret_hints) = if self
             .active_execution
             .as_ref()
             .is_some_and(|e| e.request_id == source_request_id)
         {
-            self.active_execution = None;
-        }
+            if let Some(exec) = self.active_execution.take() {
+                (exec.history_snapshot, exec.history_secret_hints)
+            } else {
+                (None, Vec::new())
+            }
+        } else {
+            (None, Vec::new())
+        };
+        let finished_at_ms = crate::model::history::now_unix_ms();
         let is_active = self.store.active_request_id() == Some(&source_request_id);
         let slot = self.response_slots.entry(source_request_id).or_default();
-        match result {
+        let history_run = match result {
             Ok(resp) => {
                 let status = resp.status_label();
                 let time = format_duration_display(resp.elapsed);
+                let run = history_snapshot.map(|snap| {
+                    crate::model::history::CompletedHistoryRun::from_response(
+                        snap,
+                        &resp,
+                        finished_at_ms,
+                        &history_secret_hints,
+                    )
+                });
                 slot.set_response(resp);
                 if is_active {
                     self.sync_active_response_editors(window, cx);
@@ -2240,16 +2301,29 @@ impl CurlForgeApp {
                         cx,
                     );
                 }
+                run
             }
             Err(err) => {
                 let title = err.kind.title().to_string();
+                let run = history_snapshot.map(|snap| {
+                    crate::model::history::CompletedHistoryRun::from_error(
+                        snap,
+                        &err,
+                        finished_at_ms,
+                        &history_secret_hints,
+                    )
+                });
                 slot.set_error(err);
                 if is_active {
                     self.set_status(title, cx);
                 } else {
                     self.set_status(format!("Background request failed: {title}."), cx);
                 }
+                run
             }
+        };
+        if let Some(run) = history_run {
+            self.record_history_run(run, cx);
         }
         cx.notify();
     }
@@ -3168,7 +3242,7 @@ impl CurlForgeApp {
         }
     }
 
-    fn close_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn close_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.modal = None;
         if self.store.active_request().is_some() {
             match self.view_mode {
@@ -3336,6 +3410,16 @@ impl CurlForgeApp {
                             }))
                     })
                     .child(div().w(px(1.0)).h(px(18.0)).bg(colors.border).mx(px(2.0)))
+                    .child(
+                        Button::new("toggle-history-settings")
+                            .ghost()
+                            .xsmall()
+                            .icon(LucideIcon::Settings2)
+                            .tooltip("History & Storage settings")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_history_settings_modal(window, cx);
+                            })),
+                    )
                     .child(
                         Button::new("toggle-layout")
                             .ghost()
@@ -4133,8 +4217,21 @@ impl CurlForgeApp {
                 name,
                 subfolder_count,
                 request_count,
+                history_count,
             } => {
                 let cid = collection_id.clone();
+                let history_note = if history_count.total > 0 {
+                    if history_count.pinned > 0 {
+                        format!(
+                            " {} history run(s) (including {} pinned) will also be deleted.",
+                            history_count.total, history_count.pinned
+                        )
+                    } else {
+                        format!(" {} history run(s) will also be deleted.", history_count.total)
+                    }
+                } else {
+                    String::new()
+                };
                 div()
                     .w(px(400.0))
                     .p(px(16.0))
@@ -4158,7 +4255,7 @@ impl CurlForgeApp {
                             .text_xs()
                             .text_color(colors.text_secondary)
                             .child(format!(
-                                "This will permanently delete {subfolder_count} subfolder(s) and {request_count} request(s) inside it, along with their profiles and stored secrets."
+                                "This will permanently delete {subfolder_count} subfolder(s) and {request_count} request(s) inside it, along with their profiles and stored secrets.{history_note}"
                             )),
                     )
                     .child(
@@ -4187,6 +4284,72 @@ impl CurlForgeApp {
                             ),
                     )
             }
+            ActiveModal::ConfirmDeleteRequest {
+                request_id,
+                name,
+                history_count,
+            } => super::app_history::render_confirm_delete_request_modal(
+                colors,
+                request_id.clone(),
+                name,
+                *history_count,
+                cx,
+            ),
+            ActiveModal::ConfirmClearHistory {
+                scope,
+                include_pinned,
+            } => {
+                let title = match scope {
+                    super::app_history::ClearHistoryScope::Request { name, .. } => {
+                        format!("Clear history for '{name}'?")
+                    }
+                    super::app_history::ClearHistoryScope::All => {
+                        "Clear all execution history?".to_string()
+                    }
+                };
+                super::app_history::render_confirm_clear_history_modal(
+                    colors,
+                    title,
+                    *include_pinned,
+                    cx,
+                )
+            }
+            ActiveModal::ConfirmRestoreSecrets { detail } => {
+                super::app_history::render_confirm_restore_secrets_modal(
+                    colors,
+                    (**detail).clone(),
+                    cx,
+                )
+            }
+            ActiveModal::ConfirmRestoreNewRequest { detail, reason } => {
+                super::app_history::render_confirm_restore_new_request_modal(
+                    colors,
+                    (**detail).clone(),
+                    reason.clone(),
+                    cx,
+                )
+            }
+            ActiveModal::HistorySettings {
+                enabled,
+                save_bodies,
+                max_age_input,
+                max_runs_input,
+                max_mib_input,
+                stats,
+                error,
+                saving,
+            } => super::app_history::render_history_settings_modal(
+                colors,
+                *enabled,
+                *save_bodies,
+                max_age_input,
+                max_runs_input,
+                max_mib_input,
+                *stats,
+                error.clone(),
+                *saving,
+                cx,
+            ),
             ActiveModal::ConfirmUnsavedClose {
                 reason,
                 in_memory_secrets,
@@ -4319,6 +4482,35 @@ impl CurlForgeApp {
                                 Some(ActiveModal::ConfirmUnsavedClose { .. }) => {
                                     this.retry_close_save(window, cx);
                                 }
+                                Some(ActiveModal::ConfirmDeleteRequest { request_id, .. }) => {
+                                    let rid = request_id.clone();
+                                    this.delete_request(rid, window, cx);
+                                }
+                                Some(ActiveModal::ConfirmClearHistory { .. }) => {
+                                    if let Some(ActiveModal::ConfirmClearHistory {
+                                        scope,
+                                        include_pinned,
+                                    }) = this.modal.take()
+                                    {
+                                        this.execute_clear_history(
+                                            scope,
+                                            include_pinned,
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                }
+                                Some(ActiveModal::ConfirmRestoreSecrets { detail }) => {
+                                    let d = (**detail).clone();
+                                    this.apply_restore_to_active_profile(&d, false, window, cx);
+                                }
+                                Some(ActiveModal::ConfirmRestoreNewRequest { detail, .. }) => {
+                                    let d = (**detail).clone();
+                                    this.execute_restore_as_new_request(d, window, cx);
+                                }
+                                Some(ActiveModal::HistorySettings { .. }) => {
+                                    this.submit_history_settings(window, cx);
+                                }
                                 None => {}
                             },
                             _ => {}
@@ -4435,27 +4627,38 @@ impl Render for CurlForgeApp {
 
         let editor_section = self.render_editor_pane(&colors, cx);
         let response_section = if let Some(active_id) = self.store.active_request_id().cloned() {
-            let is_running_this = self
-                .active_execution
-                .as_ref()
-                .is_some_and(|e| e.request_id == active_id);
-            let running_elapsed = self
-                .active_execution
-                .as_ref()
-                .filter(|e| e.request_id == active_id)
-                .map(|e| e.elapsed);
-            render_response_panel(
-                ResponseRenderInput {
-                    colors: &colors,
-                    active_request_id: active_id.clone(),
-                    is_running_this_request: is_running_this,
-                    running_elapsed,
-                    slot: self.response_slots.get(&active_id),
-                    ui: &self.response_ui,
-                },
-                cx,
-            )
-            .into_any_element()
+            if self.history_ui.pane_mode == ResponsePaneMode::History {
+                render_history_panel(&colors, &self.history_ui, cx).into_any_element()
+            } else {
+                let is_running_this = self
+                    .active_execution
+                    .as_ref()
+                    .is_some_and(|e| e.request_id == active_id);
+                let running_elapsed = self
+                    .active_execution
+                    .as_ref()
+                    .filter(|e| e.request_id == active_id)
+                    .map(|e| e.elapsed);
+                let history_count =
+                    if self.history_ui.loaded_for_request.as_ref() == Some(&active_id) {
+                        self.history_ui.runs.len()
+                    } else {
+                        0
+                    };
+                render_response_panel(
+                    ResponseRenderInput {
+                        colors: &colors,
+                        active_request_id: active_id.clone(),
+                        is_running_this_request: is_running_this,
+                        running_elapsed,
+                        slot: self.response_slots.get(&active_id),
+                        ui: &self.response_ui,
+                        history_count,
+                    },
+                    cx,
+                )
+                .into_any_element()
+            }
         } else {
             div().size_full().bg(colors.app_bg).into_any_element()
         };
@@ -5328,5 +5531,298 @@ curl -G 'https://api.example.com/stats' \\
         let (loaded, _) = reopened.load_request(&req_id, false).unwrap();
         assert_eq!(loaded.template, "curl 'https://example.com/rev2'");
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[gpui_kit::test]
+    fn restore_snapshot_modal_preserves_secret_refs_and_skips_when_no_secrets(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::model::history::{
+            HistoryOutcome, HistoryRunDetail, HistoryRunMeta, HistoryVariableSnapshot,
+        };
+        use crate::model::ids::HistoryRunId;
+
+        cx.update(gpui_kit::init);
+        let tmp = std::env::temp_dir().join(format!(
+            "curlforge_stage41_restore_{}",
+            uuid::Uuid::new_v4()
+        ));
+        let db_path = tmp.join("curlforge.sqlite3");
+        let secrets = std::sync::Arc::new(crate::model::MockSecretBackend::available());
+        let storage = SqliteStorage::open_at(&db_path, secrets.clone()).unwrap();
+        let (app, cx) =
+            cx.add_window_view(|w, c| CurlForgeApp::new_for_test_storage(storage, w, c));
+
+        let (req_id, tok_vid, saved_ref) = app.update_in(cx, |this, window, cx| {
+            this.create_new_request_in(None, window, cx);
+            let req = this.store.active_request_mut().unwrap();
+            req.sync_template(
+                "curl 'https://api.example.com' -H 'Authorization: Bearer {{tok}}' -d 'd={{date}}'"
+                    .into(),
+            );
+            req.define_variable("tok", VariableType::Secret, "LIVE_TOKEN_41")
+                .unwrap();
+            req.define_variable("date", VariableType::Date, "2026-12-30")
+                .unwrap();
+            let req_id = req.id.clone();
+            let tok_vid = req.definition("tok").unwrap().id.clone();
+            let date_vid = req.definition("date").unwrap().id.clone();
+            let active_pid = req.active_profile_id().clone();
+            this.flush_active_request_save(cx);
+            (req_id, tok_vid, (date_vid, active_pid))
+        });
+        cx.run_until_parked();
+
+        let (date_vid, active_pid) = saved_ref;
+        let orig_ref = app.update_in(cx, |this, window, cx| {
+            let orig_ref = this
+                .store
+                .active_request()
+                .unwrap()
+                .active_profile()
+                .secret_refs
+                .get(&tok_vid)
+                .cloned()
+                .expect("secret_ref must be persisted");
+
+            let make_detail = |with_secret: bool, date_val: &str| {
+                let mut vars = vec![HistoryVariableSnapshot {
+                    id: date_vid.0.clone(),
+                    name: "date".into(),
+                    var_type: "date".into(),
+                    value: Some(date_val.into()),
+                    secret_omitted: false,
+                }];
+                if with_secret {
+                    vars.push(HistoryVariableSnapshot {
+                        id: tok_vid.0.clone(),
+                        name: "tok".into(),
+                        var_type: "secret".into(),
+                        value: None,
+                        secret_omitted: true,
+                    });
+                }
+                HistoryRunDetail {
+                    meta: HistoryRunMeta {
+                        id: HistoryRunId::new(),
+                        request_id: req_id.clone(),
+                        profile_id: active_pid.clone(),
+                        request_name: "Req".into(),
+                        profile_name: "Default".into(),
+                        started_at_ms: 1,
+                        finished_at_ms: 2,
+                        outcome: HistoryOutcome::Success,
+                        status_code: Some(200),
+                        status_text: Some("OK".into()),
+                        duration_ms: 5,
+                        response_size: 2,
+                        stored_body_size: 2,
+                        has_body: true,
+                        pinned: false,
+                        error_message: None,
+                    },
+                    template: this.store.active_request().unwrap().template.clone(),
+                    variables: vars,
+                    headers: Vec::new(),
+                    content_type: None,
+                    final_url: None,
+                    num_redirects: 0,
+                    curl_exit_code: None,
+                    diagnostics: Vec::new(),
+                    body: Some(b"{}".to_vec()),
+                    body_missing: false,
+                }
+            };
+
+            // 1. Восстановление со снимком, содержащим Secret, открывает модальное окно выбора.
+            this.history_ui.selected_detail = Some(make_detail(true, "2026-07-01"));
+            this.restore_selected_history_snapshot(window, cx);
+            assert!(matches!(
+                this.modal,
+                Some(ActiveModal::ConfirmRestoreSecrets { .. })
+            ));
+
+            // Отмена не меняет текущие значения.
+            this.close_modal(window, cx);
+            assert_eq!(
+                this.store
+                    .active_request()
+                    .unwrap()
+                    .value("date")
+                    .unwrap()
+                    .as_str(),
+                "2026-12-30"
+            );
+
+            // Keep current secrets сохраняет токен и secret_ref без изменений.
+            let d = this.history_ui.selected_detail.clone().unwrap();
+            this.apply_restore_to_active_profile(&d, false, window, cx);
+            assert_eq!(
+                this.store
+                    .active_request()
+                    .unwrap()
+                    .value("date")
+                    .unwrap()
+                    .as_str(),
+                "2026-07-01"
+            );
+            assert_eq!(
+                this.store
+                    .active_request()
+                    .unwrap()
+                    .value("tok")
+                    .unwrap()
+                    .as_str(),
+                "LIVE_TOKEN_41"
+            );
+            assert_eq!(
+                this.store
+                    .active_request()
+                    .unwrap()
+                    .active_profile()
+                    .secret_refs
+                    .get(&tok_vid)
+                    .map(String::as_str),
+                Some(orig_ref.as_str())
+            );
+            this.flush_active_request_save(cx);
+            orig_ref
+        });
+        cx.run_until_parked();
+
+        // После автосохранения и повторной загрузки secret_ref и значение в keyring не изменились.
+        let reopened = SqliteStorage::open_at(&db_path, secrets).unwrap();
+        let (reloaded, _) = reopened.load_request(&req_id, false).unwrap();
+        assert_eq!(
+            reloaded.active_profile().secret_refs.get(&tok_vid).cloned(),
+            Some(orig_ref)
+        );
+        assert_eq!(reloaded.value("tok").unwrap().as_str(), "LIVE_TOKEN_41");
+        assert_eq!(reloaded.value("date").unwrap().as_str(), "2026-07-01");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[gpui_kit::test]
+    fn async_history_delete_count_ignores_deleted_request_and_restores_without_blocking(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let tmp =
+            std::env::temp_dir().join(format!("curlforge_stage41_async_{}", uuid::Uuid::new_v4()));
+        let db_path = tmp.join("curlforge.sqlite3");
+        let secrets = std::sync::Arc::new(crate::model::MockSecretBackend::available());
+        let storage = SqliteStorage::open_at(&db_path, secrets).unwrap();
+        let (app, cx) =
+            cx.add_window_view(|w, c| CurlForgeApp::new_for_test_storage(storage, w, c));
+
+        app.update_in(cx, |this, window, cx| {
+            this.create_new_request_in(None, window, cx);
+            let id_a = this.store.active_request_id().unwrap().clone();
+            this.create_new_request_in(None, window, cx);
+            // Асинхронный запрос счётчика истории для A, затем мгновенное удаление A до ответа worker.
+            this.request_delete_request(id_a.clone(), window, cx);
+            assert!(this.history_ui.action_in_flight);
+            this.deleted_request_ids.insert(id_a.clone());
+            this.store.requests_meta_mut().retain(|r| r.id != id_a);
+        });
+        cx.run_until_parked();
+
+        app.update_in(cx, |this, _, _| {
+            assert!(!this.history_ui.action_in_flight);
+            // Модальное окно удаления A не должно появиться после его удаления.
+            assert!(this.modal.is_none());
+        });
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[gpui_kit::test]
+    fn history_back_navigation_preserves_filters_and_active_request_in_both_layouts(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::model::history::{HistoryFilter, HistoryOutcome, HistoryRunMeta};
+        use crate::model::ids::HistoryRunId;
+
+        cx.update(gpui_kit::init);
+        let (app, cx) = cx.add_window_view(CurlForgeApp::new_in_memory);
+
+        app.update_in(cx, |this, window, cx| {
+            this.create_new_request_in(None, window, cx);
+            let req = this.store.active_request_mut().unwrap();
+            let req_id = req.id.clone();
+            let prof_id = req.active_profile_id().clone();
+            req.sync_template("curl 'https://live.example.com?q={{q}}'".into());
+            req.define_variable("q", VariableType::Text, "live_value")
+                .unwrap();
+            let live_template = req.template.clone();
+
+            let run_1 = HistoryRunMeta {
+                id: HistoryRunId::new(),
+                request_id: req_id.clone(),
+                profile_id: prof_id.clone(),
+                request_name: "Live".into(),
+                profile_name: "Default".into(),
+                started_at_ms: 1000,
+                finished_at_ms: 1050,
+                outcome: HistoryOutcome::Success,
+                status_code: Some(200),
+                status_text: Some("OK".into()),
+                duration_ms: 50,
+                response_size: 2,
+                stored_body_size: 2,
+                has_body: true,
+                pinned: false,
+                error_message: None,
+            };
+            let run_2 = HistoryRunMeta {
+                id: HistoryRunId::new(),
+                started_at_ms: 2000,
+                finished_at_ms: 2040,
+                ..run_1.clone()
+            };
+            let r1_id = run_1.id.clone();
+            let r2_id = run_2.id.clone();
+
+            this.history_ui.pane_mode = ResponsePaneMode::History;
+            this.history_ui.loaded_for_request = Some(req_id.clone());
+            this.history_ui.filter = HistoryFilter::Success;
+            this.history_ui.profile_filter = Some(prof_id.clone());
+            this.history_ui.runs = vec![run_2, run_1];
+            this.history_ui.compare_left = Some(r1_id.clone());
+            this.history_ui.compare_right = Some(r2_id.clone());
+
+            for layout in [ResponseLayoutMode::Bottom, ResponseLayoutMode::Right] {
+                this.store.workspace_state_mut().response_layout = layout;
+
+                // 1. Возврат из просмотра конкретной записи через Back to history.
+                this.history_ui.selected_run_id = Some(r1_id.clone());
+                let prev_gen = this.history_ui.detail_gen;
+                this.back_to_history_list(cx);
+                assert!(this.history_ui.selected_run_id.is_none());
+                assert!(this.history_ui.detail_gen > prev_gen);
+                assert_eq!(this.history_ui.filter, HistoryFilter::Success);
+                assert_eq!(this.history_ui.profile_filter, Some(prof_id.clone()));
+                assert_eq!(this.history_ui.runs.len(), 2);
+
+                // 2. Повторное нажатие на вкладку History возвращает из просмотра записи к списку.
+                this.history_ui.selected_run_id = Some(r2_id.clone());
+                this.set_response_pane_mode(ResponsePaneMode::History, window, cx);
+                assert!(this.history_ui.selected_run_id.is_none());
+                assert_eq!(this.history_ui.filter, HistoryFilter::Success);
+                assert_eq!(this.history_ui.profile_filter, Some(prof_id.clone()));
+
+                // 3. Повторное нажатие на вкладку History возвращает из сравнения к списку.
+                this.history_ui.compare_active = true;
+                this.set_response_pane_mode(ResponsePaneMode::History, window, cx);
+                assert!(!this.history_ui.compare_active);
+                assert_eq!(this.history_ui.compare_left, Some(r1_id.clone()));
+                assert_eq!(this.history_ui.compare_right, Some(r2_id.clone()));
+            }
+
+            // Текущий запрос, шаблон и значения переменных не изменились.
+            let active = this.store.active_request().unwrap();
+            assert_eq!(active.id, req_id);
+            assert_eq!(active.template, live_template);
+            assert_eq!(active.value("q").unwrap().as_str(), "live_value");
+        });
     }
 }

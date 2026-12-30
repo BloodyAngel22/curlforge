@@ -462,7 +462,7 @@ fn render_request_row(
                         .danger()
                         .on_click(move |_, window, cx| {
                             let _ = a3.update(cx, |this, cx| {
-                                this.delete_request(id_del.clone(), window, cx);
+                                this.request_delete_request(id_del.clone(), window, cx);
                             });
                         }),
                 )

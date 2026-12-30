@@ -9,6 +9,10 @@ rusqlite = { version = "0.44.0", default-features = false, features = ["bundled"
 oo7 = { version = "0.7.3", default-features = false, features = ["async-std", "native_crypto"] }
 futures-lite = "2.7.0"
 uuid = { version = "1.30.0", features = ["v4"] }
+serde = { version = "1.0.230", default-features = false, features = ["std"] }
+serde_json = { version = "1.0.157", features = ["arbitrary_precision"] }
+quick-xml = "0.41.0"
+similar = "2.7.0"
 
 [dev-dependencies]
 gpui-kit = { version = "1.2.0", default-features = false, features = ["gpui-pre", "component", "assets", "web-threads", "test-support"] }

@@ -23,8 +23,8 @@ use gpui_kit::{
 
 use crate::model::{
     BodyFormat, ExecutionError, ExecutionErrorKind, HttpResponse, RequestId, ResponseTree,
-    TreeValueKind, format_byte_size, format_duration_display, parse_json, parse_xml,
-    pretty_print_json, pretty_print_xml,
+    TreeValueKind, format_byte_size, format_duration_display, parse_json_doc, parse_xml,
+    pretty_print_json_with_info, pretty_print_xml,
 };
 
 use super::response_highlighter::response_highlighter_factory;
@@ -95,6 +95,11 @@ impl RequestResponseSlot {
     /// Очищает ошибку перед новым запуском.
     pub fn clear_error(&mut self) {
         self.last_error = None;
+    }
+
+    /// Проверяет, имеет ли узел дерева дочерние элементы (для раскрытия/сворачивания).
+    pub fn tree_has_expandable(&self, node_id: usize) -> bool {
+        matches!(&self.tree, TreeState::Ready(tree) if tree.visible_rows().iter().any(|r| r.node_id == node_id && r.expandable))
     }
 }
 
@@ -209,11 +214,13 @@ pub fn build_pretty_payload(resp: &HttpResponse) -> PrettyPayload {
             language: "text",
             warning: None,
         },
-        BodyFormat::Json => match pretty_print_json(text) {
-            Ok(formatted) => PrettyPayload {
+        BodyFormat::Json => match pretty_print_json_with_info(text) {
+            Ok((formatted, has_dups)) => PrettyPayload {
                 text: formatted,
                 language: "json",
-                warning: None,
+                warning: has_dups.then(|| {
+                    "This JSON contains duplicate object keys. All entries are preserved in order; check Raw view if exact original formatting matters.".to_string()
+                }),
             },
             Err(err) => PrettyPayload {
                 text: text.to_string(),
@@ -261,8 +268,8 @@ pub fn build_tree_state(resp: &HttpResponse) -> TreeState {
             let Some(text) = resp.body_as_utf8() else {
                 return TreeState::Unsupported("Response is not valid UTF-8.".to_string());
             };
-            match parse_json(text) {
-                Ok(val) => TreeState::Ready(ResponseTree::from_json(&val)),
+            match parse_json_doc(text) {
+                Ok(doc) => TreeState::Ready(ResponseTree::from_json(&doc.value)),
                 Err(err) => TreeState::Unsupported(format!(
                     "Invalid JSON ({} at offset {}). Check Raw or Pretty view.",
                     err.message, err.offset
@@ -292,6 +299,7 @@ pub struct ResponseRenderInput<'a> {
     pub running_elapsed: Option<Duration>,
     pub slot: Option<&'a RequestResponseSlot>,
     pub ui: &'a ResponsePanelUi,
+    pub history_count: usize,
 }
 
 /// Отрисовывает панель Response целиком, сохраняя компоновку Stage 1.
@@ -376,13 +384,12 @@ pub fn render_response_panel(
                         .items_center()
                         .gap(px(8.0))
                         .min_w_0()
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(colors.text_muted)
-                                .child("RESPONSE"),
-                        )
+                        .child(super::history_view::render_pane_mode_toggle(
+                            colors,
+                            super::history_view::ResponsePaneMode::Response,
+                            input.history_count,
+                            cx,
+                        ))
                         .when_some(
                             status_meta.clone(),
                             |el, (label, color, time, size, redir, _)| {

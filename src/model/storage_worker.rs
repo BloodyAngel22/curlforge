@@ -7,7 +7,11 @@ use std::collections::BTreeMap;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 
-use super::ids::{CollectionId, RequestId, VariableId};
+use super::history::{
+    CompletedHistoryRun, HistoryCount, HistoryFilter, HistoryRunDetail, HistoryRunMeta,
+    HistorySaveResult, HistorySettings, HistoryStorageStats, now_unix_ms,
+};
+use super::ids::{CollectionId, HistoryRunId, ProfileId, RequestId, VariableId};
 use super::request::{CollectionMeta, RequestTemplate, WorkspaceState};
 use super::storage::{
     RequestSavePayload, SecretSyncOutcome, SecretWarning, SqliteStorage, StorageError,
@@ -16,6 +20,7 @@ use super::variable::VariableValue;
 
 type Reply<T> = Sender<Result<T, StorageError>>;
 type DeleteCollectionResult = (Vec<RequestId>, Vec<SecretWarning>);
+type SaveHistorySettingsResult = (usize, Option<String>, HistoryStorageStats);
 
 enum DbCommand {
     LoadRequest {
@@ -84,6 +89,64 @@ enum DbCommand {
     DeleteCollection {
         id: CollectionId,
         reply: Reply<(Vec<RequestId>, Vec<SecretWarning>)>,
+    },
+    SaveHistoryRun {
+        run: CompletedHistoryRun,
+        reply: Reply<HistorySaveResult>,
+    },
+    ListHistoryRuns {
+        request_id: RequestId,
+        filter: HistoryFilter,
+        profile_filter: Option<ProfileId>,
+        limit: usize,
+        offset: usize,
+        reply: Reply<Vec<HistoryRunMeta>>,
+    },
+    ListHistoryProfiles {
+        request_id: RequestId,
+        reply: Reply<Vec<(ProfileId, String)>>,
+    },
+    LoadHistoryRunDetail {
+        run_id: HistoryRunId,
+        reply: Reply<HistoryRunDetail>,
+    },
+    LoadHistoryPair {
+        left_id: HistoryRunId,
+        right_id: HistoryRunId,
+        reply: Reply<(HistoryRunDetail, HistoryRunDetail)>,
+    },
+    SetHistoryPinned {
+        run_id: HistoryRunId,
+        pinned: bool,
+        reply: Reply<(usize, Option<String>)>,
+    },
+    DeleteHistoryRun {
+        run_id: HistoryRunId,
+        reply: Reply<()>,
+    },
+    ClearRequestHistory {
+        request_id: RequestId,
+        include_pinned: bool,
+        reply: Reply<usize>,
+    },
+    ClearAllHistory {
+        include_pinned: bool,
+        reply: Reply<usize>,
+    },
+    LoadHistorySettings {
+        reply: Reply<(HistorySettings, HistoryStorageStats)>,
+    },
+    SaveHistorySettings {
+        settings: HistorySettings,
+        reply: Reply<(usize, Option<String>, HistoryStorageStats)>,
+    },
+    GetRequestHistoryCount {
+        request_id: RequestId,
+        reply: Reply<HistoryCount>,
+    },
+    GetCollectionHistoryCount {
+        collection_id: CollectionId,
+        reply: Reply<HistoryCount>,
     },
     Shutdown,
 }
@@ -257,6 +320,148 @@ impl StorageWorker {
         rx
     }
 
+    pub fn save_history_run(
+        &self,
+        run: CompletedHistoryRun,
+    ) -> Receiver<Result<HistorySaveResult, StorageError>> {
+        let (reply, rx) = mpsc::channel();
+        self.send(DbCommand::SaveHistoryRun { run, reply });
+        rx
+    }
+
+    pub fn list_history_runs(
+        &self,
+        request_id: RequestId,
+        filter: HistoryFilter,
+        profile_filter: Option<ProfileId>,
+        limit: usize,
+        offset: usize,
+    ) -> Receiver<Result<Vec<HistoryRunMeta>, StorageError>> {
+        let (reply, rx) = mpsc::channel();
+        self.send(DbCommand::ListHistoryRuns {
+            request_id,
+            filter,
+            profile_filter,
+            limit,
+            offset,
+            reply,
+        });
+        rx
+    }
+
+    pub fn list_history_profiles(
+        &self,
+        request_id: RequestId,
+    ) -> Receiver<Result<Vec<(ProfileId, String)>, StorageError>> {
+        let (reply, rx) = mpsc::channel();
+        self.send(DbCommand::ListHistoryProfiles { request_id, reply });
+        rx
+    }
+
+    pub fn load_history_run_detail(
+        &self,
+        run_id: HistoryRunId,
+    ) -> Receiver<Result<HistoryRunDetail, StorageError>> {
+        let (reply, rx) = mpsc::channel();
+        self.send(DbCommand::LoadHistoryRunDetail { run_id, reply });
+        rx
+    }
+
+    pub fn load_history_pair(
+        &self,
+        left_id: HistoryRunId,
+        right_id: HistoryRunId,
+    ) -> Receiver<Result<(HistoryRunDetail, HistoryRunDetail), StorageError>> {
+        let (reply, rx) = mpsc::channel();
+        self.send(DbCommand::LoadHistoryPair {
+            left_id,
+            right_id,
+            reply,
+        });
+        rx
+    }
+
+    pub fn set_history_pinned(
+        &self,
+        run_id: HistoryRunId,
+        pinned: bool,
+    ) -> Receiver<Result<(usize, Option<String>), StorageError>> {
+        let (reply, rx) = mpsc::channel();
+        self.send(DbCommand::SetHistoryPinned {
+            run_id,
+            pinned,
+            reply,
+        });
+        rx
+    }
+
+    pub fn delete_history_run(&self, run_id: HistoryRunId) -> Receiver<Result<(), StorageError>> {
+        let (reply, rx) = mpsc::channel();
+        self.send(DbCommand::DeleteHistoryRun { run_id, reply });
+        rx
+    }
+
+    pub fn clear_request_history(
+        &self,
+        request_id: RequestId,
+        include_pinned: bool,
+    ) -> Receiver<Result<usize, StorageError>> {
+        let (reply, rx) = mpsc::channel();
+        self.send(DbCommand::ClearRequestHistory {
+            request_id,
+            include_pinned,
+            reply,
+        });
+        rx
+    }
+
+    pub fn clear_all_history(&self, include_pinned: bool) -> Receiver<Result<usize, StorageError>> {
+        let (reply, rx) = mpsc::channel();
+        self.send(DbCommand::ClearAllHistory {
+            include_pinned,
+            reply,
+        });
+        rx
+    }
+
+    pub fn load_history_settings(
+        &self,
+    ) -> Receiver<Result<(HistorySettings, HistoryStorageStats), StorageError>> {
+        let (reply, rx) = mpsc::channel();
+        self.send(DbCommand::LoadHistorySettings { reply });
+        rx
+    }
+
+    pub fn save_history_settings(
+        &self,
+        settings: HistorySettings,
+    ) -> Receiver<Result<SaveHistorySettingsResult, StorageError>> {
+        let (reply, rx) = mpsc::channel();
+        self.send(DbCommand::SaveHistorySettings { settings, reply });
+        rx
+    }
+
+    pub fn get_request_history_count(
+        &self,
+        request_id: RequestId,
+    ) -> Receiver<Result<HistoryCount, StorageError>> {
+        let (reply, rx) = mpsc::channel();
+        self.send(DbCommand::GetRequestHistoryCount { request_id, reply });
+        rx
+    }
+
+    pub fn get_collection_history_count(
+        &self,
+        collection_id: CollectionId,
+    ) -> Receiver<Result<HistoryCount, StorageError>> {
+        let (reply, rx) = mpsc::channel();
+        self.send(DbCommand::GetCollectionHistoryCount {
+            collection_id,
+            reply,
+        });
+        rx
+    }
+
     /// Синхронно дожидается завершения всех поставленных в очередь операций и останавливает поток.
     pub fn shutdown(&mut self) {
         if let Some(tx) = self.tx.take() {
@@ -335,6 +540,92 @@ fn worker_loop(mut storage: SqliteStorage, rx: Receiver<DbCommand>) {
             }
             DbCommand::DeleteCollection { id, reply } => {
                 let _ = reply.send(storage.delete_collection(&id));
+            }
+            DbCommand::SaveHistoryRun { run, reply } => {
+                let _ = reply.send(storage.save_history_run(&run, now_unix_ms()));
+            }
+            DbCommand::ListHistoryRuns {
+                request_id,
+                filter,
+                profile_filter,
+                limit,
+                offset,
+                reply,
+            } => {
+                let _ = reply.send(storage.list_history_runs(
+                    &request_id,
+                    filter,
+                    profile_filter.as_ref(),
+                    limit,
+                    offset,
+                ));
+            }
+            DbCommand::ListHistoryProfiles { request_id, reply } => {
+                let _ = reply.send(storage.list_history_profiles(&request_id));
+            }
+            DbCommand::LoadHistoryRunDetail { run_id, reply } => {
+                let _ = reply.send(storage.load_history_run_detail(&run_id));
+            }
+            DbCommand::LoadHistoryPair {
+                left_id,
+                right_id,
+                reply,
+            } => {
+                let res = (|| {
+                    let left = storage.load_history_run_detail(&left_id)?;
+                    let right = storage.load_history_run_detail(&right_id)?;
+                    Ok((left, right))
+                })();
+                let _ = reply.send(res);
+            }
+            DbCommand::SetHistoryPinned {
+                run_id,
+                pinned,
+                reply,
+            } => {
+                let _ = reply.send(storage.set_history_pinned(&run_id, pinned, now_unix_ms()));
+            }
+            DbCommand::DeleteHistoryRun { run_id, reply } => {
+                let _ = reply.send(storage.delete_history_run(&run_id));
+            }
+            DbCommand::ClearRequestHistory {
+                request_id,
+                include_pinned,
+                reply,
+            } => {
+                let _ = reply.send(storage.clear_request_history(&request_id, include_pinned));
+            }
+            DbCommand::ClearAllHistory {
+                include_pinned,
+                reply,
+            } => {
+                let _ = reply.send(storage.clear_all_history(include_pinned));
+            }
+            DbCommand::LoadHistorySettings { reply } => {
+                let res = (|| {
+                    let settings = storage.load_history_settings()?;
+                    let stats = storage.history_stats()?;
+                    Ok((settings, stats))
+                })();
+                let _ = reply.send(res);
+            }
+            DbCommand::SaveHistorySettings { settings, reply } => {
+                let res = (|| {
+                    let (pruned, warning) =
+                        storage.save_history_settings(&settings, now_unix_ms())?;
+                    let stats = storage.history_stats()?;
+                    Ok((pruned, warning, stats))
+                })();
+                let _ = reply.send(res);
+            }
+            DbCommand::GetRequestHistoryCount { request_id, reply } => {
+                let _ = reply.send(storage.count_request_history(&request_id));
+            }
+            DbCommand::GetCollectionHistoryCount {
+                collection_id,
+                reply,
+            } => {
+                let _ = reply.send(storage.count_collection_history(&collection_id));
             }
             DbCommand::Shutdown => break,
         }

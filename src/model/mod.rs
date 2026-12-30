@@ -2,8 +2,11 @@
 
 pub mod curl_parser;
 pub mod curl_tokens;
+pub mod diff;
 pub mod executor;
 pub mod formatters;
+pub mod history;
+pub mod history_storage;
 pub mod ids;
 pub mod prepared_request;
 pub mod request;
@@ -20,8 +23,8 @@ mod integration_tests;
 pub use curl_tokens::{TokenKind, tokenize_curl};
 pub use executor::{CancellationHandle, execute_prepared_request};
 pub use formatters::{
-    BodyFormat, ResponseTokenKind, ResponseTree, TreeValueKind, parse_json, parse_xml,
-    pretty_print_json, pretty_print_xml, tokenize_json_slice, tokenize_xml_slice,
+    BodyFormat, ResponseTokenKind, ResponseTree, TreeValueKind, parse_json_doc, parse_xml,
+    pretty_print_json_with_info, pretty_print_xml, tokenize_json_slice, tokenize_xml_slice,
 };
 pub use ids::{CollectionId, ProfileId, RequestId, VariableId};
 pub use prepared_request::{prepare_request, redact_text};

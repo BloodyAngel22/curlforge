@@ -711,23 +711,55 @@ fn push_secret(secrets: &mut Vec<String>, candidate: &str) {
     }
 }
 
-/// Скрывает известные значения секретов в строках ошибок и диагностики.
+/// Расширяет список секретов прямым и URL-кодированным представлениями (`%XX`, `%xx` и `+`).
+pub fn expand_secret_variants(secrets: &[String]) -> Vec<String> {
+    let mut variants = Vec::with_capacity(secrets.len());
+    let mut seen = HashSet::new();
+    for raw in secrets {
+        if raw.is_empty() {
+            continue;
+        }
+        let upper = percent_encode_secret(raw, true, false);
+        let lower = percent_encode_secret(raw, false, false);
+        let form_upper = percent_encode_secret(raw, true, true);
+        let form_lower = percent_encode_secret(raw, false, true);
+        for candidate in [raw.clone(), upper, lower, form_upper, form_lower] {
+            if !candidate.is_empty() && seen.insert(candidate.clone()) {
+                variants.push(candidate);
+            }
+        }
+    }
+    variants.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    variants
+}
+
+fn percent_encode_secret(raw: &str, upper_hex: bool, space_as_plus: bool) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else if space_as_plus && b == b' ' {
+            out.push('+');
+        } else if upper_hex {
+            out.push_str(&format!("%{b:02X}"));
+        } else {
+            out.push_str(&format!("%{b:02x}"));
+        }
+    }
+    out
+}
+
+/// Скрывает известные значения секретов (прямые и URL-кодированные) в строках ошибок и диагностики.
 pub fn redact_text(input: &str, secrets: &[String]) -> String {
     if secrets.is_empty() || input.is_empty() {
         return input.to_string();
     }
-    // Сначала заменяем более длинные секреты, чтобы не оставлять частичные фрагменты.
-    let mut ordered: Vec<&str> = secrets
-        .iter()
-        .map(String::as_str)
-        .filter(|s| !s.is_empty())
-        .collect();
-    ordered.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    // Сначала заменяем более длинные варианты, чтобы не оставлять частичные фрагменты.
+    let ordered = expand_secret_variants(secrets);
     let mut out = input.to_string();
-    let mut seen = HashSet::new();
     for secret in ordered {
-        if seen.insert(secret) && out.contains(secret) {
-            out = out.replace(secret, "[REDACTED]");
+        if out.contains(&secret) {
+            out = out.replace(&secret, "[REDACTED]");
         }
     }
     out

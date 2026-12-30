@@ -1,7 +1,9 @@
 //! Компоненты интерфейса CurlForge на базе GPUI и GPUI Kit.
 
 pub mod app;
+mod app_history;
 pub mod highlighter;
+pub mod history_view;
 pub mod response_highlighter;
 pub mod response_view;
 pub mod sidebar;
