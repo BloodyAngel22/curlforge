@@ -4,6 +4,7 @@ mod model;
 mod ui;
 
 use std::borrow::Cow;
+use std::sync::Arc;
 
 use gpui_kit::{
     AppContext as _, AssetSource, KeyBinding, Result, SharedString, TaskExt as _, WindowBounds,
@@ -12,9 +13,10 @@ use gpui_kit::{
     bounds, init, open_window, px, size,
 };
 
+use model::{OsSecretBackend, SqliteStorage, default_db_path};
 use ui::{
     ApplyFind, CopyCurrent, CreateVariableAction, CurlForgeApp, FormatCurlAction, NewRequestAction,
-    SendRequestAction, ToggleLeftPanel, ToggleRightPanel,
+    SaveNowAction, SendRequestAction, ToggleLeftPanel, ToggleRightPanel,
 };
 
 // Добавляем только те Lucide-иконки, которых нет в базовом наборе `Assets`,
@@ -34,7 +36,19 @@ icon_assets!(
         ChevronRight,
         ChevronDown,
         LoaderCircle,
-        Ban
+        Ban,
+        Folder,
+        FolderOpen,
+        FolderPlus,
+        FolderInput,
+        Ellipsis,
+        CopyPlus,
+        Layers,
+        Save,
+        ShieldAlert,
+        RotateCw,
+        Columns2,
+        Rows2
     ]
 );
 
@@ -64,12 +78,19 @@ fn main() {
             KeyBinding::new("ctrl-shift-e", CreateVariableAction, None),
             KeyBinding::new("ctrl-shift-c", CopyCurrent, None),
             KeyBinding::new("ctrl-n", NewRequestAction, None),
+            KeyBinding::new("ctrl-s", SaveNowAction, None),
             KeyBinding::new("ctrl-b", ToggleLeftPanel, None),
             KeyBinding::new("ctrl-shift-b", ToggleRightPanel, None),
             KeyBinding::new("ctrl-f", ApplyFind, None),
             KeyBinding::new("ctrl-enter", SendRequestAction, None),
             KeyBinding::new("ctrl-shift-f", FormatCurlAction, None),
         ]);
+
+        let secrets = Arc::new(OsSecretBackend::new());
+        let storage_init = default_db_path().and_then(|path| {
+            let storage = SqliteStorage::open_at(&path, secrets)?;
+            Ok((path, storage))
+        });
 
         let window_bounds = WindowBounds::Windowed(bounds(
             gpui_kit::point(px(120.0), px(80.0)),
@@ -81,9 +102,9 @@ fn main() {
             ..Default::default()
         };
 
-        open_window(options, cx, |window, cx| {
+        open_window(options, cx, move |window, cx| {
             window.set_window_title("CurlForge");
-            cx.new(|cx| CurlForgeApp::new(window, cx))
+            cx.new(|cx| CurlForgeApp::new_with_storage(storage_init, window, cx))
         })
         .detach_and_log_err(cx);
     });

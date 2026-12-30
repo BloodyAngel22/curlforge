@@ -54,6 +54,7 @@ impl SyntaxPalette {
 }
 
 /// Дополнительные цвета панелей и акцентов поверх темы GPUI Kit.
+#[derive(Clone, Copy)]
 pub struct SurfaceColors {
     pub app_bg: Hsla,
     pub sidebar_bg: Hsla,

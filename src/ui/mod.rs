@@ -4,9 +4,11 @@ pub mod app;
 pub mod highlighter;
 pub mod response_highlighter;
 pub mod response_view;
+pub mod sidebar;
 pub mod theme;
+pub mod variables_panel;
 
 pub use app::{
     ApplyFind, CopyCurrent, CreateVariableAction, CurlForgeApp, FormatCurlAction, NewRequestAction,
-    SendRequestAction, ToggleLeftPanel, ToggleRightPanel,
+    SaveNowAction, SendRequestAction, ToggleLeftPanel, ToggleRightPanel,
 };

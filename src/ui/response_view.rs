@@ -156,7 +156,7 @@ impl ResponsePanelUi {
         cx: &mut Context<super::app::CurlForgeApp>,
     ) {
         let key = (request_id, response_gen, payload.language);
-        if self.synced_pretty_key == Some(key) {
+        if self.synced_pretty_key.as_ref() == Some(&key) {
             return;
         }
         let text = payload.text.clone();
@@ -178,7 +178,7 @@ impl ResponsePanelUi {
         cx: &mut Context<super::app::CurlForgeApp>,
     ) {
         let key = (request_id, response_gen);
-        if self.synced_raw_key == Some(key) {
+        if self.synced_raw_key.as_ref() == Some(&key) {
             return;
         }
         let text = raw_text.to_string();
@@ -846,6 +846,8 @@ fn render_tree_body(
             let text_secondary = colors.text_secondary;
             let hover_row = colors.hover_row;
 
+            let req_for_collapse = request_id.clone();
+            let req_for_list = request_id;
             div()
                 .flex_1()
                 .min_h_0()
@@ -875,7 +877,7 @@ fn render_tree_body(
                                 .xsmall()
                                 .label("Collapse all")
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.collapse_response_tree(request_id, cx);
+                                    this.collapse_response_tree(req_for_collapse.clone(), cx);
                                 })),
                         ),
                 )
@@ -884,14 +886,12 @@ fn render_tree_body(
                         "response-tree-list",
                         row_count,
                         cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
-                            let Some(rows) =
-                                this.response_slots
-                                    .get(&request_id)
-                                    .and_then(|s| match &s.tree {
-                                        TreeState::Ready(t) => Some(t.visible_rows()),
-                                        _ => None,
-                                    })
-                            else {
+                            let Some(rows) = this.response_slots.get(&req_for_list).and_then(|s| {
+                                match &s.tree {
+                                    TreeState::Ready(t) => Some(t.visible_rows()),
+                                    _ => None,
+                                }
+                            }) else {
                                 return Vec::new();
                             };
                             let end = range.end.min(rows.len());
@@ -903,6 +903,8 @@ fn render_tree_body(
                                     let expandable = row.expandable;
                                     let expanded = row.expanded;
                                     let indent_px = (row.depth.min(20) as f32) * 16.0 + 8.0;
+                                    let req_for_toggle = req_for_list.clone();
+                                    let req_for_copy = req_for_list.clone();
                                     let value_color = match row.kind {
                                         TreeValueKind::String => syntax.string,
                                         TreeValueKind::Number => syntax.number,
@@ -933,7 +935,9 @@ fn render_tree_body(
                                             el.cursor_pointer().on_click(cx.listener(
                                                 move |this, _, _, cx| {
                                                     this.toggle_response_tree_node(
-                                                        request_id, node_id, cx,
+                                                        req_for_toggle.clone(),
+                                                        node_id,
+                                                        cx,
                                                     );
                                                 },
                                             ))
@@ -987,7 +991,9 @@ fn render_tree_body(
                                                 .tooltip("Copy value")
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.copy_response_tree_value(
-                                                        request_id, node_id, cx,
+                                                        req_for_copy.clone(),
+                                                        node_id,
+                                                        cx,
                                                     );
                                                 })),
                                         )

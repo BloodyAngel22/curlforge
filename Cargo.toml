@@ -5,6 +5,10 @@ edition = "2024"
 
 [dependencies]
 gpui-kit = { version = "1.2.0", default-features = false, features = ["gpui-pre", "component", "assets", "web-threads"] }
+rusqlite = { version = "0.44.0", default-features = false, features = ["bundled"] }
+oo7 = { version = "0.7.3", default-features = false, features = ["async-std", "native_crypto"] }
+futures-lite = "2.7.0"
+uuid = { version = "1.30.0", features = ["v4"] }
 
 [dev-dependencies]
 gpui-kit = { version = "1.2.0", default-features = false, features = ["gpui-pre", "component", "assets", "web-threads", "test-support"] }

@@ -2,6 +2,8 @@
 
 use std::fmt;
 
+use super::ids::VariableId;
+
 /// Максимальная длина имени переменной для защиты от случайных опечаток и вставки больших текстов.
 pub const MAX_VARIABLE_NAME_LEN: usize = 64;
 
@@ -38,6 +40,27 @@ impl VariableType {
         }
     }
 
+    /// Возвращает строковый код типа для хранения в SQLite.
+    pub fn as_db_str(self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Number => "number",
+            Self::Date => "date",
+            Self::Secret => "secret",
+        }
+    }
+
+    /// Разбирает строковый код типа из SQLite.
+    pub fn from_db_str(raw: &str) -> Option<Self> {
+        match raw {
+            "text" => Some(Self::Text),
+            "number" => Some(Self::Number),
+            "date" => Some(Self::Date),
+            "secret" => Some(Self::Secret),
+            _ => None,
+        }
+    }
+
     /// Проверяет корректность строкового значения для данного типа переменной.
     /// Пустое значение считается допустимым как незаполненное состояние, но не-пустое
     /// проверяется для Number и Date.
@@ -71,17 +94,29 @@ impl fmt::Display for VariableType {
     }
 }
 
-/// Описание переменной в шаблоне запроса (независимо от текущего значения).
+/// Описание переменной в шаблоне запроса (независимо от профиля и текущего значения).
+/// Стабильный `id` сохраняется при переименовании и Undo/Redo, чтобы значения профилей не терялись.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VariableDefinition {
+    pub id: VariableId,
     pub name: String,
     pub var_type: VariableType,
 }
 
 impl VariableDefinition {
-    /// Создаёт новое определение переменной с уже провалидированным именем.
+    /// Создаёт новое определение переменной со сгенерированным стабильным `id`.
     pub fn new(name: impl Into<String>, var_type: VariableType) -> Self {
         Self {
+            id: VariableId::new(),
+            name: name.into(),
+            var_type,
+        }
+    }
+
+    /// Восстанавливает определение переменной с существующим стабильным `id`.
+    pub fn with_id(id: VariableId, name: impl Into<String>, var_type: VariableType) -> Self {
+        Self {
+            id,
             name: name.into(),
             var_type,
         }
@@ -115,11 +150,6 @@ impl VariableValue {
     /// Возвращает исходную строку значения без экранирования.
     pub fn as_str(&self) -> &str {
         &self.raw
-    }
-
-    /// Обновляет значение переменной.
-    pub fn set(&mut self, raw: impl Into<String>) {
-        self.raw = raw.into();
     }
 }
 

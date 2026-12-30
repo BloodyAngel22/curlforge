@@ -562,14 +562,10 @@ impl PreparedRequest {
                 PreparedArg::ShowError => lines.push("-S".to_string()),
                 PreparedArg::Url {
                     value,
-                    explicit_flag,
+                    explicit_flag: _,
                 } => {
-                    let quoted = quote_posix(value);
-                    if *explicit_flag {
-                        lines.push(format!("--url {quoted}"));
-                    } else {
-                        lines.push(quoted);
-                    }
+                    // Всегда используем явный `--url`, чтобы URL не мог быть истолкован как флаг curl.
+                    lines.push(format!("--url {}", quote_posix(value)));
                 }
                 PreparedArg::Request(v) => lines.push(format!("-X {}", quote_posix(v))),
                 PreparedArg::Header(v) => lines.push(format!("-H {}", quote_posix(v))),
@@ -814,6 +810,9 @@ fn validate_http_method(method: &str) -> Result<(), String> {
 fn validate_url(url: &str) -> Result<(), String> {
     if url.is_empty() {
         return Err("Request URL cannot be empty.".to_string());
+    }
+    if url.starts_with('-') {
+        return Err("Request URL cannot start with '-' (use an HTTP or HTTPS URL).".to_string());
     }
     for ch in url.chars() {
         let code = ch as u32;
@@ -1116,5 +1115,33 @@ mod tests {
                 "expected rejection for: {bad}"
             );
         }
+    }
+
+    #[test]
+    fn rejects_leading_dash_url_and_always_emits_explicit_url_flag() {
+        // URL, начинающийся с дефиса, должен отклоняться как для позиционного аргумента, так и для `--url`.
+        for (tpl, v) in [
+            ("curl '{{url}}'", vec![("url", "-o/tmp/pwned")]),
+            ("curl '{{url}}'", vec![("url", "--output=/tmp/pwned")]),
+            ("curl '{{url}}'", vec![("url", "-")]),
+            ("curl --url '{{url}}'", vec![("url", "-o/tmp/pwned")]),
+            ("curl -- '-o/tmp/pwned'", vec![]),
+        ] {
+            let err = prepare_request(tpl, &defs(&[("url", VariableType::Text)]), &vals(&v))
+                .expect_err(&format!("expected rejection for {tpl} with {v:?}"));
+            assert!(
+                err.iter().any(|i| i.message.contains("start with '-'")),
+                "unexpected error for {tpl} with {v:?}: {err:?}"
+            );
+        }
+
+        // Обычный позиционный URL в Resolved всегда выводится через явный `--url` и проходит повторный импорт.
+        let prepared = prepare_request("curl 'https://api.example.com/v1'", &[], &BTreeMap::new())
+            .expect("valid positional URL should succeed");
+        let resolved = prepared.to_resolved_curl();
+        assert!(resolved.contains("  --url 'https://api.example.com/v1'"));
+        let reparsed = prepare_request(&resolved, &[], &BTreeMap::new()).unwrap();
+        assert_eq!(reparsed.to_resolved_curl(), resolved);
+        assert_eq!(reparsed.url, prepared.url);
     }
 }
