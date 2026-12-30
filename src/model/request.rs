@@ -4,6 +4,8 @@ use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::ops::Range;
 
+use super::curl_parser::{ParseError, format_curl_command};
+use super::prepared_request::{PrepareIssue, PreparedRequest, RequestSnapshot, prepare_request};
 use super::template::{
     ResolveResult, find_invalid_placeholders, find_unclosed_quote, referenced_variable_names,
     rename_placeholder_edits, resolve_template,
@@ -69,6 +71,9 @@ pub enum ResolvedIssue {
     UnclosedQuote {
         quote: char,
     },
+    RequestError {
+        message: String,
+    },
 }
 
 impl ResolvedIssue {
@@ -89,6 +94,7 @@ impl ResolvedIssue {
             Self::UnclosedQuote { quote } => {
                 format!("Unclosed quote ({quote}) in cURL template.")
             }
+            Self::RequestError { message } => message.clone(),
         }
     }
 }
@@ -239,7 +245,27 @@ impl RequestTemplate {
             .collect()
     }
 
-    /// Проверяет все условия перед копированием команды `Resolved`.
+    /// Создаёт неизменяемый снимок шаблона, определений и текущих значений переменных
+    /// для безопасного фонового выполнения HTTP-запроса.
+    pub fn snapshot(&self) -> RequestSnapshot {
+        RequestSnapshot {
+            template: self.template.clone(),
+            definitions: self.definitions.clone(),
+            values: self.values.clone(),
+        }
+    }
+
+    /// Подготавливает единую провалидированную модель запроса для выполнения и `Resolved`.
+    pub fn prepare_request(&self) -> Result<PreparedRequest, Vec<PrepareIssue>> {
+        prepare_request(&self.template, &self.definitions, &self.values)
+    }
+
+    /// Форматирует текущий шаблон cURL в многострочный вид без изменения семантики.
+    pub fn formatted_template(&self) -> Result<String, ParseError> {
+        format_curl_command(&self.template)
+    }
+
+    /// Проверяет все условия перед копированием команды `Resolved` и отправкой запроса.
     pub fn validate_resolved(&self) -> ResolvedValidation {
         let mut issues = Vec::new();
         let mut invalid_variables = HashSet::new();
@@ -272,6 +298,21 @@ impl RequestTemplate {
                     name,
                     var_type: def.var_type,
                     reason: reason.to_string(),
+                });
+            }
+        }
+
+        // Дополнительная структурная и security-проверка через единый конвейер PreparedRequest.
+        if issues.is_empty()
+            && !self.template.trim().is_empty()
+            && let Err(prep_issues) = self.prepare_request()
+        {
+            for pi in prep_issues {
+                if let Some(var) = pi.variable {
+                    invalid_variables.insert(var);
+                }
+                issues.push(ResolvedIssue::RequestError {
+                    message: pi.message,
                 });
             }
         }
@@ -507,8 +548,16 @@ impl RequestTemplate {
         Ok(())
     }
 
-    /// Возвращает сформированную команду Resolved с подстановкой текущих значений переменных.
+    /// Возвращает сформированную команду Resolved из единой модели `PreparedRequest`.
+    /// Если шаблон пока неполный или содержит ошибки, возвращает черновой предпросмотр Stage 1,
+    /// но копирование остаётся заблокированным проверкой `validate_resolved()`.
     pub fn resolved_curl(&self) -> ResolveResult {
+        if let Ok(prepared) = self.prepare_request() {
+            return ResolveResult {
+                text: prepared.to_resolved_curl(),
+                unresolved: Vec::new(),
+            };
+        }
         resolve_template(&self.template, &self.values)
     }
 }
@@ -818,7 +867,11 @@ mod tests {
 
     #[test]
     fn validates_resolved_command_before_copy() {
-        let mut req = RequestTemplate::new(RequestId(1), "Stats", "curl -d 'n={{feed_id}}'");
+        let mut req = RequestTemplate::new(
+            RequestId(1),
+            "Stats",
+            "curl 'https://api.example.com' -d 'n={{feed_id}}'",
+        );
         // Undefined variable blocks copy.
         let v1 = req.validate_resolved();
         assert!(!v1.can_copy());
@@ -836,12 +889,14 @@ mod tests {
         assert!(req.validate_resolved().can_copy());
 
         // Empty Text variable is allowed.
-        req.sync_template("curl -d 'n={{feed_id}}' -d 'note={{note}}'".to_string());
+        req.sync_template(
+            "curl 'https://api.example.com' -d 'n={{feed_id}}' -d 'note={{note}}'".to_string(),
+        );
         req.define_variable("note", VariableType::Text, "").unwrap();
         assert!(req.validate_resolved().can_copy());
 
         // Invalid placeholder syntax blocks copy.
-        req.sync_template("curl -d '{{bad-name}}'".to_string());
+        req.sync_template("curl 'https://api.example.com' -d '{{bad-name}}'".to_string());
         assert!(!req.validate_resolved().can_copy());
 
         // Unclosed quote blocks copy.
@@ -913,7 +968,7 @@ mod tests {
         assert_eq!(req.template, "curl '{{host}}/stats'");
         assert_eq!(
             req.resolved_curl().text,
-            "curl 'https://api.example.com/stats'"
+            "curl -q \\\n  --globoff \\\n  --proto '=http,https' \\\n  --proto-redir '=http,https' \\\n  'https://api.example.com/stats' \\\n  --connect-timeout '10' \\\n  -m '60'"
         );
     }
 

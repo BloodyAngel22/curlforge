@@ -2,7 +2,8 @@
 
 use std::collections::HashMap;
 use std::ops::Range;
-use std::time::Duration;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use gpui_kit::{
     AppContext as _, ClipboardItem, Context, Entity, FocusHandle, Focusable, InteractiveElement,
@@ -24,11 +25,16 @@ use gpui_kit::{
 };
 
 use crate::model::{
-    CreateVariableOutcome, HistoryDirection, RequestId, VariableType, WorkspaceStore,
-    validate_variable_name,
+    CancellationHandle, CreateVariableOutcome, ExecutionError, ExecutionErrorKind,
+    HistoryDirection, RequestId, VariableType, WorkspaceStore, execute_prepared_request,
+    format_duration_display, prepare_request, redact_text, validate_variable_name,
 };
 
 use super::highlighter::curl_highlighter_factory;
+use super::response_view::{
+    PrettyState, RequestResponseSlot, ResponsePanelUi, ResponseRenderInput, ResponseViewMode,
+    TreeState, build_pretty_payload, build_tree_state, render_response_panel,
+};
 use super::theme::{SurfaceColors, apply_dark_theme};
 
 actions!(
@@ -40,8 +46,20 @@ actions!(
         ToggleLeftPanel,
         ToggleRightPanel,
         ApplyFind,
+        SendRequestAction,
+        FormatCurlAction,
     ]
 );
+
+/// Состояние одного активного HTTP-запроса (одновременно выполняется не более одного).
+struct ActiveExecution {
+    request_id: RequestId,
+    started: Instant,
+    elapsed: Duration,
+    cancel: CancellationHandle,
+    _poll_task: Task<()>,
+    _timer_task: Task<()>,
+}
 
 /// Режим отображения центральной панели редактора.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -107,6 +125,11 @@ pub struct CurlForgeApp {
     /// Направление следующего события изменения текста, зафиксированное в capture-фазе Undo/Redo.
     pending_history_direction: Option<HistoryDirection>,
     history_capture_gen: u64,
+    /// Последние результаты выполнения HTTP-запросов в памяти (отдельно для каждого запроса).
+    pub(super) response_slots: HashMap<RequestId, RequestResponseSlot>,
+    response_ui: ResponsePanelUi,
+    active_execution: Option<ActiveExecution>,
+    _view_build_task: Option<Task<()>>,
 }
 
 impl CurlForgeApp {
@@ -169,6 +192,8 @@ impl CurlForgeApp {
             },
         );
 
+        let response_ui = ResponsePanelUi::new(window, cx);
+
         let mut app = Self {
             store,
             template_editor,
@@ -190,6 +215,10 @@ impl CurlForgeApp {
             suppress_editor_sync: false,
             pending_history_direction: None,
             history_capture_gen: 0,
+            response_slots: HashMap::new(),
+            response_ui,
+            active_execution: None,
+            _view_build_task: None,
         };
         app.sync_variable_inputs(window, cx);
         app.template_editor
@@ -230,8 +259,11 @@ impl CurlForgeApp {
         });
         self.suppress_editor_sync = false;
 
+        self.response_ui.invalidate_sync();
         self.refresh_resolved_editor(window, cx);
         self.sync_variable_inputs(window, cx);
+        self.sync_active_response_editors(window, cx);
+        self.ensure_response_view_prepared(cx);
         cx.notify();
     }
 
@@ -255,7 +287,9 @@ impl CurlForgeApp {
         });
         self.suppress_editor_sync = false;
 
+        self.response_ui.invalidate_sync();
         self.refresh_resolved_editor(window, cx);
+        self.sync_active_response_editors(window, cx);
         self.set_status("Created a new request. Paste a cURL command to start.", cx);
         cx.notify();
     }
@@ -313,7 +347,7 @@ impl CurlForgeApp {
     }
 
     /// Показывает временное сообщение в строке состояния внизу окна.
-    fn set_status(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
+    pub(super) fn set_status(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
         self.status_notice = Some(message.into());
         self._status_reset_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_secs(3)).await;
@@ -388,6 +422,416 @@ impl CurlForgeApp {
             });
         }));
         cx.notify();
+    }
+
+    /// Форматирует текущий cURL-шаблон в многострочный вид одним шагом Undo.
+    /// Если команда не разбирается, исходный текст редактора не изменяется.
+    pub(super) fn format_active_template(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let current = self.template_editor.read(cx).value().to_string();
+        self.store
+            .active_request_mut()
+            .sync_template(current.clone());
+        match self.store.active_request().formatted_template() {
+            Ok(formatted) => {
+                if formatted == current {
+                    self.set_status("Command is already formatted.", cx);
+                    cx.notify();
+                    return;
+                }
+                self.suppress_editor_sync = true;
+                self.template_editor.update(cx, |state, cx| {
+                    state.replace_ranges([(0..current.len(), formatted.clone())], window, cx);
+                    state.focus(window, cx);
+                });
+                self.suppress_editor_sync = false;
+                self.store.active_request_mut().sync_template(formatted);
+                self.refresh_resolved_editor(window, cx);
+                self.sync_variable_inputs(window, cx);
+                self.set_status("Formatted cURL command (Ctrl+Z to undo).", cx);
+                cx.notify();
+            }
+            Err(err) => {
+                self.set_status(format!("Cannot format: {}", err.message()), cx);
+                cx.notify();
+            }
+        }
+    }
+
+    /// Запускает HTTP-запрос для неизменяемого снимка текущего активного запроса.
+    pub(super) fn send_active_request(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_execution.is_some() {
+            self.set_status("A request is already running. Cancel it first.", cx);
+            cx.notify();
+            return;
+        }
+
+        let current_text = self.template_editor.read(cx).value().to_string();
+        self.store.active_request_mut().sync_template(current_text);
+
+        let request_id = self.store.active_request_id();
+        let snapshot = self.store.active_request().snapshot();
+        let secret_hints: Vec<String> = snapshot
+            .definitions
+            .iter()
+            .filter(|d| d.var_type == VariableType::Secret)
+            .filter_map(|d| snapshot.values.get(&d.name))
+            .map(|v| v.as_str().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+
+        let prepared =
+            match prepare_request(&snapshot.template, &snapshot.definitions, &snapshot.values) {
+                Ok(p) => p,
+                Err(issues) => {
+                    let raw_msg = issues
+                        .iter()
+                        .map(|i| i.message.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    let safe_msg = redact_text(&raw_msg, &secret_hints);
+                    self.response_slots
+                        .entry(request_id)
+                        .or_default()
+                        .set_error(ExecutionError {
+                            kind: ExecutionErrorKind::InvalidRequest,
+                            message: safe_msg,
+                            elapsed: Duration::ZERO,
+                            curl_exit_code: None,
+                            diagnostics: Vec::new(),
+                        });
+                    self.set_status("Cannot send: fix template or variable issues.", cx);
+                    cx.notify();
+                    return;
+                }
+            };
+
+        self.response_slots
+            .entry(request_id)
+            .or_default()
+            .clear_error();
+        let started = Instant::now();
+        let cancel = CancellationHandle::new();
+        let cancel_bg = cancel.clone();
+        let (tx, rx) = mpsc::channel();
+
+        // Выполняем блокирующий вызов `curl` в отдельном OS-потоке, чтобы не занимать пул GPUI.
+        std::thread::spawn(move || {
+            let result = execute_prepared_request(&prepared, &cancel_bg);
+            let _ = tx.send(result);
+        });
+
+        let poll_task = cx.spawn_in(window, async move |this, cx| {
+            loop {
+                match rx.try_recv() {
+                    Ok(result) => {
+                        let _ = this.update_in(cx, |app, window, cx| {
+                            app.finish_execution(request_id, result, window, cx);
+                        });
+                        break;
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        let _ = this.update_in(cx, |app, window, cx| {
+                            app.finish_execution(
+                                request_id,
+                                Err(ExecutionError {
+                                    kind: ExecutionErrorKind::CurlError,
+                                    message: "Execution worker exited unexpectedly.".to_string(),
+                                    elapsed: started.elapsed(),
+                                    curl_exit_code: None,
+                                    diagnostics: Vec::new(),
+                                }),
+                                window,
+                                cx,
+                            );
+                        });
+                        break;
+                    }
+                    Err(mpsc::TryRecvError::Empty) => {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(25))
+                            .await;
+                    }
+                }
+            }
+        });
+
+        let timer_task = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
+                let keep_going = this
+                    .update(cx, |app, cx| {
+                        if let Some(exec) = &mut app.active_execution
+                            && exec.request_id == request_id
+                        {
+                            exec.elapsed = exec.started.elapsed();
+                            cx.notify();
+                            return true;
+                        }
+                        false
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        });
+
+        self.active_execution = Some(ActiveExecution {
+            request_id,
+            started,
+            elapsed: Duration::ZERO,
+            cancel,
+            _poll_task: poll_task,
+            _timer_task: timer_task,
+        });
+        self.set_status("Sending request…", cx);
+        cx.notify();
+    }
+
+    /// Завершает текущее выполнение и привязывает результат строго к исходному `request_id`.
+    fn finish_execution(
+        &mut self,
+        source_request_id: RequestId,
+        result: Result<crate::model::HttpResponse, ExecutionError>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .active_execution
+            .as_ref()
+            .is_some_and(|e| e.request_id == source_request_id)
+        {
+            self.active_execution = None;
+        }
+
+        let slot = self.response_slots.entry(source_request_id).or_default();
+        match result {
+            Ok(resp) => {
+                let status = resp.status_label();
+                let time = format_duration_display(resp.elapsed);
+                slot.set_response(resp);
+                if source_request_id == self.store.active_request_id() {
+                    self.sync_active_response_editors(window, cx);
+                    self.ensure_response_view_prepared(cx);
+                    self.set_status(format!("Response received: {status} in {time}."), cx);
+                } else {
+                    self.set_status(
+                        format!("Background request finished: {status} ({time})."),
+                        cx,
+                    );
+                }
+            }
+            Err(err) => {
+                let title = err.kind.title().to_string();
+                slot.set_error(err);
+                if source_request_id == self.store.active_request_id() {
+                    self.set_status(title, cx);
+                } else {
+                    self.set_status(format!("Background request failed: {title}."), cx);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// Отменяет текущее выполнение HTTP-запроса.
+    pub(super) fn cancel_active_request(&mut self, cx: &mut Context<Self>) {
+        if let Some(exec) = &self.active_execution {
+            exec.cancel.cancel();
+            self.set_status("Cancelling request…", cx);
+            cx.notify();
+        }
+    }
+
+    /// Переключает режим просмотра панели Response и лениво запускает фоновую подготовку данных.
+    pub(super) fn set_response_view_mode(
+        &mut self,
+        mode: ResponseViewMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.response_ui.mode = mode;
+        self.sync_active_response_editors(window, cx);
+        self.ensure_response_view_prepared(cx);
+        cx.notify();
+    }
+
+    /// Синхронизирует `Pretty` и `Raw` редакторы с активным запросом только при изменении данных.
+    fn sync_active_response_editors(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let req_id = self.store.active_request_id();
+        let Some(slot) = self.response_slots.get(&req_id) else {
+            return;
+        };
+        let resp_gen = slot.response_gen;
+        if let Some(resp) = &slot.response
+            && self.response_ui.mode == ResponseViewMode::Raw
+            && let Some(raw_text) = resp.body_as_utf8()
+        {
+            self.response_ui
+                .sync_raw_editor(req_id, resp_gen, raw_text, window, cx);
+        }
+        if self.response_ui.mode == ResponseViewMode::Pretty
+            && let PrettyState::Ready(payload) = &slot.pretty
+        {
+            self.response_ui
+                .sync_pretty_editor(req_id, resp_gen, payload, window, cx);
+        }
+    }
+
+    /// Запускает фоновое форматирование JSON/XML или построение дерева только для активной вкладки.
+    fn ensure_response_view_prepared(&mut self, cx: &mut Context<Self>) {
+        let req_id = self.store.active_request_id();
+        let mode = self.response_ui.mode;
+        let Some(slot) = self.response_slots.get_mut(&req_id) else {
+            return;
+        };
+        let Some(resp) = slot.response.clone() else {
+            return;
+        };
+        let resp_gen = slot.response_gen;
+
+        match mode {
+            ResponseViewMode::Pretty if matches!(slot.pretty, PrettyState::NotBuilt) => {
+                slot.pretty = PrettyState::Building;
+                let bg_resp = resp.clone();
+                self._view_build_task = Some(cx.spawn(async move |this, cx| {
+                    let payload = cx
+                        .background_executor()
+                        .spawn(async move { build_pretty_payload(&bg_resp) })
+                        .await;
+                    let _ = this.update(cx, |app, cx| {
+                        if let Some(s) = app.response_slots.get_mut(&req_id)
+                            && s.response_gen == resp_gen
+                        {
+                            s.pretty = PrettyState::Ready(payload);
+                            cx.notify();
+                        }
+                    });
+                }));
+            }
+            ResponseViewMode::Tree if matches!(slot.tree, TreeState::NotBuilt) => {
+                slot.tree = TreeState::Building;
+                let bg_resp = resp.clone();
+                self._view_build_task = Some(cx.spawn(async move |this, cx| {
+                    let tree_state = cx
+                        .background_executor()
+                        .spawn(async move { build_tree_state(&bg_resp) })
+                        .await;
+                    let _ = this.update(cx, |app, cx| {
+                        if let Some(s) = app.response_slots.get_mut(&req_id)
+                            && s.response_gen == resp_gen
+                        {
+                            s.tree = tree_state;
+                            cx.notify();
+                        }
+                    });
+                }));
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn toggle_response_tree_node(
+        &mut self,
+        request_id: RequestId,
+        node_id: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(slot) = self.response_slots.get_mut(&request_id)
+            && let TreeState::Ready(tree) = &mut slot.tree
+        {
+            tree.toggle(node_id);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn collapse_response_tree(&mut self, request_id: RequestId, cx: &mut Context<Self>) {
+        if let Some(slot) = self.response_slots.get_mut(&request_id)
+            && let TreeState::Ready(tree) = &mut slot.tree
+        {
+            tree.collapse_all();
+            cx.notify();
+        }
+    }
+
+    pub(super) fn copy_response_tree_value(
+        &mut self,
+        request_id: RequestId,
+        node_id: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(value) = self
+            .response_slots
+            .get(&request_id)
+            .and_then(|s| match &s.tree {
+                TreeState::Ready(tree) => Some(tree.copy_value_for(node_id)),
+                _ => None,
+            })
+        else {
+            return;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(value));
+        self.set_status("Tree value copied to clipboard.", cx);
+        cx.notify();
+    }
+
+    pub(super) fn copy_active_response(&mut self, cx: &mut Context<Self>) {
+        let req_id = self.store.active_request_id();
+        let Some(slot) = self.response_slots.get(&req_id) else {
+            return;
+        };
+        let Some(resp) = &slot.response else {
+            return;
+        };
+        let (text, label) = match self.response_ui.mode {
+            ResponseViewMode::Headers => {
+                let all = resp
+                    .headers
+                    .iter()
+                    .map(|h| format!("{}: {}", h.name, h.value))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                (all, "All response headers copied.")
+            }
+            ResponseViewMode::Pretty => {
+                if let PrettyState::Ready(payload) = &slot.pretty {
+                    (payload.text.clone(), "Pretty response copied.")
+                } else if let Some(raw) = resp.body_as_utf8() {
+                    (raw.to_string(), "Response body copied.")
+                } else {
+                    return;
+                }
+            }
+            ResponseViewMode::Raw | ResponseViewMode::Tree => {
+                let Some(raw) = resp.body_as_utf8() else {
+                    return;
+                };
+                (raw.to_string(), "Raw response copied.")
+            }
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.set_status(label, cx);
+        cx.notify();
+    }
+
+    pub(super) fn open_response_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.response_ui.mode {
+            ResponseViewMode::Pretty => {
+                self.response_ui.pretty_editor.update(cx, |s, cx| {
+                    s.focus(window, cx);
+                    s.open_search(false, cx);
+                });
+            }
+            ResponseViewMode::Raw => {
+                self.response_ui.raw_editor.update(cx, |s, cx| {
+                    s.focus(window, cx);
+                    s.open_search(false, cx);
+                });
+            }
+            _ => {}
+        }
     }
 
     /// Открывает форму создания переменной из текущего выделения в редакторе шаблона.
@@ -867,15 +1311,42 @@ impl CurlForgeApp {
                     .flex()
                     .items_center()
                     .gap(px(6.0))
-                    .child(
+                    .when_some(
+                        self.active_execution.as_ref().map(|e| e.elapsed),
+                        |el, elapsed| {
+                            el.child(
+                                div()
+                                    .px(px(6.0))
+                                    .py(px(2.0))
+                                    .rounded(px(4.0))
+                                    .bg(colors.accent_soft)
+                                    .text_xs()
+                                    .text_color(colors.accent)
+                                    .child(format_duration_display(elapsed)),
+                            )
+                        },
+                    )
+                    .child(if self.active_execution.is_some() {
+                        Button::new("cancel-request")
+                            .danger()
+                            .xsmall()
+                            .icon(LucideIcon::Square)
+                            .label("Cancel")
+                            .tooltip("Cancel active request")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.cancel_active_request(cx);
+                            }))
+                    } else {
                         Button::new("send-request")
-                            .secondary()
+                            .primary()
                             .xsmall()
                             .icon(LucideIcon::Send)
                             .label("Send")
-                            .disabled(true)
-                            .tooltip("HTTP execution will be available in Stage 2"),
-                    )
+                            .tooltip("Send HTTP request via system curl (Ctrl+Enter)")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.send_active_request(window, cx);
+                            }))
+                    })
                     .child(div().w(px(1.0)).h(px(18.0)).bg(colors.border).mx(px(2.0)))
                     .child(
                         Button::new("toggle-layout")
@@ -1046,7 +1517,7 @@ impl CurlForgeApp {
                     .border_color(colors.border)
                     .text_xs()
                     .text_color(colors.text_muted)
-                    .child("Stored in memory · Stage 1"),
+                    .child("Stored in memory · Stage 2"),
             )
     }
 
@@ -1057,7 +1528,27 @@ impl CurlForgeApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let editor_section = self.render_editor_pane(colors, cx);
-        let response_section = self.render_response_pane(colors);
+        let active_req_id = self.store.active_request_id();
+        let is_running_this = self
+            .active_execution
+            .as_ref()
+            .is_some_and(|e| e.request_id == active_req_id);
+        let running_elapsed = self
+            .active_execution
+            .as_ref()
+            .filter(|e| e.request_id == active_req_id)
+            .map(|e| e.elapsed);
+        let response_section = render_response_panel(
+            ResponseRenderInput {
+                colors,
+                active_request_id: active_req_id,
+                is_running_this_request: is_running_this,
+                running_elapsed,
+                slot: self.response_slots.get(&active_req_id),
+                ui: &self.response_ui,
+            },
+            cx,
+        );
 
         div()
             .size_full()
@@ -1193,6 +1684,17 @@ impl CurlForgeApp {
                                         .tooltip("Create variable from selection (Ctrl+Shift+E)")
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.open_create_variable_from_selection(window, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("format-curl-btn")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(LucideIcon::WandSparkles)
+                                        .label("Format")
+                                        .tooltip("Format cURL command into multiple lines (Ctrl+Shift+F)")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.format_active_template(window, cx);
                                         })),
                                 )
                                 .child(div().w(px(1.0)).h(px(16.0)).bg(colors.border).mx(px(2.0)))
@@ -1370,65 +1872,6 @@ impl CurlForgeApp {
                                 })
                             }),
                     ),
-            )
-    }
-
-    /// Рендерит нижнюю (или правую) панель Response с честным пустым состоянием.
-    fn render_response_pane(&self, colors: &SurfaceColors) -> impl IntoElement {
-        div()
-            .size_full()
-            .bg(colors.app_bg)
-            .flex()
-            .flex_col()
-            .child(
-                div()
-                    .h(px(32.0))
-                    .flex_none()
-                    .px(px(12.0))
-                    .bg(colors.panel_header_bg)
-                    .border_b_1()
-                    .border_color(colors.border)
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                            .text_color(colors.text_muted)
-                            .child("RESPONSE"),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(colors.text_muted)
-                            .child("Stage 2 preview"),
-                    ),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .p(px(16.0))
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .gap(px(6.0))
-                    .child(
-                        Icon::new(IconName::Info)
-                            .size(px(18.0))
-                            .text_color(colors.text_muted),
-                    )
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(gpui_kit::FontWeight::MEDIUM)
-                            .text_color(colors.text_secondary)
-                            .child("HTTP execution arrives in Stage 2"),
-                    )
-                    .child(div().text_xs().text_color(colors.text_muted).child(
-                        "Use Template / Resolved and Copy to inspect or run your cURL safely.",
-                    )),
             )
     }
 
@@ -2168,7 +2611,9 @@ impl Focusable for CurlForgeApp {
 }
 
 impl Render for CurlForgeApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Синхронизируем редакторы ответа, если фоновая задача только что завершила форматирование.
+        self.sync_active_response_editors(window, cx);
         let colors = SurfaceColors::dark();
         let top_bar = self.render_top_bar(&colors, cx);
         let workspace = self.render_workspace(&colors, cx);
@@ -2235,6 +2680,12 @@ impl Render for CurlForgeApp {
                     state.focus(window, cx);
                     state.open_search(false, cx);
                 });
+            }))
+            .on_action(cx.listener(|this, _: &SendRequestAction, window, cx| {
+                this.send_active_request(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &FormatCurlAction, window, cx| {
+                this.format_active_template(window, cx);
             }))
             .child(top_bar)
             .child(div().flex_1().min_h_0().w_full().child(main_split))
@@ -2398,11 +2849,15 @@ mod tests {
         app.update_in(cx, |this, window, cx| {
             // Добавляем неопределённую переменную в шаблон.
             this.template_editor.update(cx, |editor, cx| {
-                editor.replace_all("curl -d 'x={{missing}}'", window, cx);
+                editor.replace_all(
+                    "curl 'https://api.example.com' -d 'x={{missing}}'",
+                    window,
+                    cx,
+                );
             });
             this.store
                 .active_request_mut()
-                .sync_template("curl -d 'x={{missing}}'".into());
+                .sync_template("curl 'https://api.example.com' -d 'x={{missing}}'".into());
 
             // Template копируется даже с ошибками.
             cx.write_to_clipboard(ClipboardItem::new_string("sentinel".into()));
@@ -2410,7 +2865,7 @@ mod tests {
             this.copy_current_view(cx);
             assert_eq!(
                 cx.read_from_clipboard().and_then(|c| c.text()),
-                Some("curl -d 'x={{missing}}'".to_string())
+                Some("curl 'https://api.example.com' -d 'x={{missing}}'".to_string())
             );
 
             // Resolved НЕ должен перезаписывать буфер обмена при ошибке.
@@ -2435,7 +2890,10 @@ mod tests {
             this.copy_current_view(cx);
             assert_eq!(
                 cx.read_from_clipboard().and_then(|c| c.text()),
-                Some("curl -d 'x=real_secret_42'".to_string())
+                Some(
+                    "curl -q \\\n  --globoff \\\n  --proto '=http,https' \\\n  --proto-redir '=http,https' \\\n  'https://api.example.com' \\\n  -d 'x=real_secret_42' \\\n  --connect-timeout '10' \\\n  -m '60'"
+                        .to_string()
+                )
             );
             assert!(
                 this.status_notice
@@ -2529,6 +2987,128 @@ mod tests {
                 editor.open_search(false, cx);
                 assert!(editor.search_session().is_active());
             });
+        });
+    }
+
+    #[gpui_kit::test]
+    fn format_command_supports_undo_and_preserves_invalid_template(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (app, cx) = cx.add_window_view(CurlForgeApp::new);
+
+        let one_line =
+            "curl -s -G 'https://api.example.com/stats' -H 'X-A: 1' --data-urlencode 'feed=42'";
+
+        app.update_in(cx, |this, window, cx| {
+            this.template_editor.update(cx, |editor, cx| {
+                editor.replace_all(one_line, window, cx);
+                editor.focus(window, cx);
+            });
+            this.store
+                .active_request_mut()
+                .sync_template(one_line.to_string());
+
+            this.format_active_template(window, cx);
+            let formatted = this.template_editor.read(cx).value().to_string();
+            assert!(formatted.contains("\\\n  -H 'X-A: 1'"));
+            assert!(formatted.contains("\\\n  --data-urlencode 'feed=42'"));
+        });
+
+        cx.run_until_parked();
+        cx.dispatch_action(Undo);
+        cx.run_until_parked();
+
+        app.update_in(cx, |this, window, cx| {
+            assert_eq!(this.template_editor.read(cx).value().as_ref(), one_line);
+
+            // Невалидная команда не должна изменяться при Format.
+            let broken = "curl 'https://api.example.com";
+            this.template_editor.update(cx, |editor, cx| {
+                editor.replace_all(broken, window, cx);
+            });
+            this.store
+                .active_request_mut()
+                .sync_template(broken.to_string());
+            this.format_active_template(window, cx);
+            assert_eq!(this.template_editor.read(cx).value().as_ref(), broken);
+            assert!(
+                this.status_notice
+                    .as_deref()
+                    .is_some_and(|s| s.contains("Cannot format"))
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn response_tabs_tree_toggle_and_error_preserves_previous_response(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (app, cx) = cx.add_window_view(CurlForgeApp::new);
+
+        app.update_in(cx, |this, window, cx| {
+            let req_id = this.store.active_request_id();
+            let resp = crate::model::HttpResponse {
+                status_code: 200,
+                status_text: Some("OK".to_string()),
+                elapsed: Duration::from_millis(12),
+                body: br#"{"user":{"name":"Ada"},"ok":true}"#.to_vec(),
+                body_size: 33,
+                content_type: Some("application/json".to_string()),
+                final_url: "http://127.0.0.1:8080/ok".to_string(),
+                headers: vec![crate::model::response::ResponseHeader {
+                    name: "Content-Type".to_string(),
+                    value: "application/json".to_string(),
+                }],
+                curl_exit_code: 0,
+                num_redirects: 0,
+                format: crate::model::BodyFormat::Json,
+                diagnostics: Vec::new(),
+            };
+            this.finish_execution(req_id, Ok(resp), window, cx);
+            // Переключаемся на Tree и Raw.
+            this.set_response_view_mode(ResponseViewMode::Tree, window, cx);
+            let slot = this.response_slots.get_mut(&req_id).unwrap();
+            let tree_state = build_tree_state(slot.response.as_ref().unwrap());
+            slot.tree = tree_state;
+            let initial_rows = match &slot.tree {
+                TreeState::Ready(t) => t.visible_rows().len(),
+                _ => panic!("expected ready tree"),
+            };
+            let user_node_id = match &slot.tree {
+                TreeState::Ready(t) => t.visible_rows()[1].node_id,
+                _ => panic!("expected ready tree"),
+            };
+            this.toggle_response_tree_node(req_id, user_node_id, cx);
+            let expanded_rows = match &this.response_slots[&req_id].tree {
+                TreeState::Ready(t) => t.visible_rows().len(),
+                _ => panic!("expected ready tree"),
+            };
+            assert!(expanded_rows > initial_rows);
+
+            // Ошибка нового выполнения не должна стирать предыдущий ответ.
+            this.finish_execution(
+                req_id,
+                Err(ExecutionError {
+                    kind: ExecutionErrorKind::Connection,
+                    message: "Connection refused".to_string(),
+                    elapsed: Duration::from_millis(5),
+                    curl_exit_code: Some(7),
+                    diagnostics: Vec::new(),
+                }),
+                window,
+                cx,
+            );
+            let slot_after = &this.response_slots[&req_id];
+            assert!(slot_after.response.is_some());
+            assert_eq!(
+                slot_after.last_error.as_ref().unwrap().kind,
+                ExecutionErrorKind::Connection
+            );
+
+            // Переключение на новый запрос изолирует ответ.
+            let second_id = this.store.create_request();
+            assert_ne!(second_id, req_id);
+            assert!(!this.response_slots.contains_key(&second_id));
+            this.select_request(req_id, window, cx);
+            assert!(this.response_slots[&req_id].response.is_some());
         });
     }
 }

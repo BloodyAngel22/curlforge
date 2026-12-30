@@ -21,6 +21,11 @@ pub struct SyntaxPalette {
     pub variable_invalid_bg: Hsla,
     pub escape: Hsla,
     pub comment: Hsla,
+    pub json_key: Hsla,
+    pub json_bool: Hsla,
+    pub json_null: Hsla,
+    pub xml_tag: Hsla,
+    pub xml_attr: Hsla,
 }
 
 impl SyntaxPalette {
@@ -39,6 +44,11 @@ impl SyntaxPalette {
             variable_invalid_bg: hsla(0.0, 0.91, 0.71, 0.14),
             escape: rgb(0x6b7280).into(),
             comment: rgb(0x5f6675).into(),
+            json_key: rgb(0x7aa2f7).into(),
+            json_bool: rgb(0xc099ff).into(),
+            json_null: rgb(0x6b7485).into(),
+            xml_tag: rgb(0x7aa2f7).into(),
+            xml_attr: rgb(0xc099ff).into(),
         }
     }
 }

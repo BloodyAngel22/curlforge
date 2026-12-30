@@ -10,7 +10,185 @@
 use std::collections::{BTreeMap, HashSet};
 use std::ops::Range;
 
+use super::curl_parser::TokenPlaceholder;
+use super::formatters::{escape_json_string_content, validate_json};
 use super::variable::{VariableValue, validate_variable_name};
+
+/// Ошибка контекстной подстановки переменных в JSON-тело запроса.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JsonSubstitutionError {
+    UndefinedVariable { name: String },
+    AmbiguousContext { name: String, reason: String },
+    InvalidStandaloneValue { name: String, reason: String },
+    InvalidResultJson { reason: String },
+}
+
+impl std::fmt::Display for JsonSubstitutionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UndefinedVariable { name } => {
+                write!(f, "Undefined variable '{{{{{name}}}}}' in JSON body.")
+            }
+            Self::AmbiguousContext { name, reason } => {
+                write!(f, "Ambiguous JSON context for '{{{{{name}}}}}': {reason}")
+            }
+            Self::InvalidStandaloneValue { name, reason } => {
+                write!(
+                    f,
+                    "Variable '{{{{{name}}}}}' is used as a standalone JSON value: {reason}"
+                )
+            }
+            Self::InvalidResultJson { reason } => {
+                write!(f, "Resolved JSON body is invalid: {reason}")
+            }
+        }
+    }
+}
+
+/// Подставляет значения переменных в обычный (не JSON) аргумент за один проход
+/// строго по позициям плейсхолдеров из шаблона. Значения, содержащие `{{` или `}}`,
+/// вставляются буквально и никогда не пересканируются.
+pub fn substitute_plain_placeholders(
+    raw: &str,
+    placeholders: &[TokenPlaceholder],
+    values: &BTreeMap<String, VariableValue>,
+) -> Result<String, String> {
+    if placeholders.is_empty() {
+        return Ok(raw.to_string());
+    }
+    let mut out = String::with_capacity(raw.len() + 16);
+    let mut cursor = 0;
+    for ph in placeholders {
+        out.push_str(&raw[cursor..ph.range.start]);
+        let val = values
+            .get(&ph.name)
+            .ok_or_else(|| format!("Undefined variable '{{{{{}}}}}' in template.", ph.name))?;
+        out.push_str(val.as_str());
+        cursor = ph.range.end;
+    }
+    out.push_str(&raw[cursor..]);
+    Ok(out)
+}
+
+/// Контекстно подставляет переменные в JSON-тело запроса:
+/// - внутри JSON-строки (`"key":"{{var}}"`) применяет JSON-экранирование без внешних кавычек;
+/// - в позиции самостоятельного JSON-значения (`"id":{{var}}`) проверяет валидность JSON-значения
+///   и вставляет его без принудительного преобразования в строку.
+///
+/// После подстановки проверяет валидность всего итогового JSON.
+pub fn substitute_json_placeholders(
+    raw: &str,
+    placeholders: &[TokenPlaceholder],
+    values: &BTreeMap<String, VariableValue>,
+) -> Result<String, JsonSubstitutionError> {
+    if placeholders.is_empty() {
+        validate_json(raw).map_err(|e| JsonSubstitutionError::InvalidResultJson {
+            reason: format!("{} (offset {})", e.message, e.offset),
+        })?;
+        return Ok(raw.to_string());
+    }
+
+    let mut out = String::with_capacity(raw.len() + 32);
+    let mut cursor = 0;
+    let mut in_string = false;
+    let mut escaped = false;
+
+    for ph in placeholders {
+        let before = &raw[cursor..ph.range.start];
+        for ch in before.chars() {
+            if in_string {
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    in_string = false;
+                }
+            } else if ch == '"' {
+                in_string = true;
+            }
+        }
+        out.push_str(before);
+
+        let value = values
+            .get(&ph.name)
+            .ok_or_else(|| JsonSubstitutionError::UndefinedVariable {
+                name: ph.name.clone(),
+            })?
+            .as_str();
+
+        if in_string {
+            if escaped {
+                return Err(JsonSubstitutionError::AmbiguousContext {
+                    name: ph.name.clone(),
+                    reason: "placeholder immediately follows a backslash inside a JSON string."
+                        .to_string(),
+                });
+            }
+            out.push_str(&escape_json_string_content(value));
+        } else {
+            // Запрещаем склеивать самостоятельный JSON-плейсхолдер с соседними токенами (например `12{{id}}`).
+            let prev_char = raw[..ph.range.start].chars().next_back();
+            let next_char = raw[ph.range.end..].chars().next();
+            let valid_prev =
+                prev_char.is_none_or(|c| matches!(c, ' ' | '\t' | '\n' | '\r' | ':' | ',' | '['));
+            let valid_next =
+                next_char.is_none_or(|c| matches!(c, ' ' | '\t' | '\n' | '\r' | ',' | '}' | ']'));
+            if !valid_prev || !valid_next {
+                return Err(JsonSubstitutionError::AmbiguousContext {
+                    name: ph.name.clone(),
+                    reason: "placeholder is glued to adjacent characters outside a JSON string. Wrap it in quotes if it should be a string.".to_string(),
+                });
+            }
+            if value.is_empty() {
+                return Err(JsonSubstitutionError::InvalidStandaloneValue {
+                    name: ph.name.clone(),
+                    reason: "empty value is not a valid JSON value (wrap in quotes for an empty string).".to_string(),
+                });
+            }
+            if let Err(err) = validate_json(value) {
+                return Err(JsonSubstitutionError::InvalidStandaloneValue {
+                    name: ph.name.clone(),
+                    reason: format!(
+                        "value is not valid JSON ({}). Wrap the placeholder in quotes to send it as a string.",
+                        err.message
+                    ),
+                });
+            }
+            out.push_str(value);
+        }
+
+        cursor = ph.range.end;
+    }
+
+    let tail = &raw[cursor..];
+    for ch in tail.chars() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+        } else if ch == '"' {
+            in_string = true;
+        }
+    }
+    out.push_str(tail);
+
+    if in_string {
+        return Err(JsonSubstitutionError::InvalidResultJson {
+            reason: "unterminated JSON string literal.".to_string(),
+        });
+    }
+
+    validate_json(&out).map_err(|e| JsonSubstitutionError::InvalidResultJson {
+        reason: format!("{} (offset {})", e.message, e.offset),
+    })?;
+
+    Ok(out)
+}
 
 /// Позиция одного найденного валидного плейсхолдера `{{name}}` в байтах UTF-8.
 #[derive(Debug, Clone, PartialEq, Eq)]

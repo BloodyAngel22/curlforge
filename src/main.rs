@@ -13,13 +13,30 @@ use gpui_kit::{
 };
 
 use ui::{
-    ApplyFind, CopyCurrent, CreateVariableAction, CurlForgeApp, NewRequestAction, ToggleLeftPanel,
-    ToggleRightPanel,
+    ApplyFind, CopyCurrent, CreateVariableAction, CurlForgeApp, FormatCurlAction, NewRequestAction,
+    SendRequestAction, ToggleLeftPanel, ToggleRightPanel,
 };
 
 // Добавляем только те Lucide-иконки, которых нет в базовом наборе `Assets`,
 // чтобы не раздувать размер бинарного файла.
-icon_assets!(ExtraIcons, [Braces, Pencil, Lock, Hash, Type, Send, Trash]);
+icon_assets!(
+    ExtraIcons,
+    [
+        Braces,
+        Pencil,
+        Lock,
+        Hash,
+        Type,
+        Send,
+        Trash,
+        WandSparkles,
+        Square,
+        ChevronRight,
+        ChevronDown,
+        LoaderCircle,
+        Ban
+    ]
+);
 
 /// Объединяет стандартный набор иконок GPUI Kit с несколькими дополнительными иконками CurlForge.
 struct CurlForgeAssets;
@@ -50,6 +67,8 @@ fn main() {
             KeyBinding::new("ctrl-b", ToggleLeftPanel, None),
             KeyBinding::new("ctrl-shift-b", ToggleRightPanel, None),
             KeyBinding::new("ctrl-f", ApplyFind, None),
+            KeyBinding::new("ctrl-enter", SendRequestAction, None),
+            KeyBinding::new("ctrl-shift-f", FormatCurlAction, None),
         ]);
 
         let window_bounds = WindowBounds::Windowed(bounds(
