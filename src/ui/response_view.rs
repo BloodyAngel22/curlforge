@@ -18,7 +18,7 @@ use gpui_kit::{
     },
     div,
     prelude::FluentBuilder,
-    px, rgb, uniform_list,
+    px, uniform_list,
 };
 
 use crate::model::{
@@ -27,9 +27,11 @@ use crate::model::{
     pretty_print_json_with_info, pretty_print_xml,
 };
 
-use super::components::{empty_state, icon_button, loading_state, segmented_tab, status_badge};
+use super::components::{
+    empty_state, icon_button_d, loading_state, segmented_tab_d, status_badge, warning_banner,
+};
 use super::response_highlighter::response_highlighter_factory;
-use super::theme::{Metrics, SurfaceColors, SyntaxPalette};
+use super::theme::{DensityMetrics, Metrics, SurfaceColors, active_syntax_palette};
 
 /// Четыре режима отображения ответа в нижней / правой панели.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -295,6 +297,7 @@ pub fn build_tree_state(resp: &HttpResponse) -> TreeState {
 /// Контекст, необходимый для рендера панели Response.
 pub struct ResponseRenderInput<'a> {
     pub colors: &'a SurfaceColors,
+    pub density: &'a DensityMetrics,
     pub active_request_id: RequestId,
     pub is_running_this_request: bool,
     pub running_elapsed: Option<Duration>,
@@ -309,6 +312,7 @@ pub fn render_response_panel(
     cx: &mut Context<super::app::CurlForgeApp>,
 ) -> impl IntoElement + use<> {
     let colors = input.colors;
+    let dm = input.density;
     let mode = input.ui.mode;
     let resp = input.slot.and_then(|s| s.response.as_ref());
     let last_error = input.slot.and_then(|s| s.last_error.as_ref());
@@ -333,11 +337,16 @@ pub fn render_response_panel(
     let content: gpui_kit::AnyElement = if let Some(resp_arc) = resp {
         match mode {
             ResponseViewMode::Pretty => render_pretty_body(colors, resp_arc, input.slot, input.ui),
-            ResponseViewMode::Tree => {
-                render_tree_body(colors, input.active_request_id, input.slot, input.ui, cx)
-            }
+            ResponseViewMode::Tree => render_tree_body(
+                colors,
+                dm,
+                input.active_request_id,
+                input.slot,
+                input.ui,
+                cx,
+            ),
             ResponseViewMode::Raw => render_raw_body(colors, resp_arc, input.ui),
-            ResponseViewMode::Headers => render_headers_body(colors, resp_arc, cx),
+            ResponseViewMode::Headers => render_headers_body(colors, dm, resp_arc, cx),
         }
     } else if input.is_running_this_request {
         render_loading_empty(colors, input.running_elapsed.unwrap_or_default(), cx)
@@ -352,7 +361,7 @@ pub fn render_response_panel(
             .gap(px(4.0))
             .child(
                 div()
-                    .text_xs()
+                    .text_size(px(dm.font_caption))
                     .text_color(colors.text_muted)
                     .child("No previous HTTP response to display."),
             )
@@ -369,24 +378,25 @@ pub fn render_response_panel(
         // Верхняя строка: переключатель Response | History, статус/время/размер, вкладки и действия.
         .child(
             div()
-                .h(px(Metrics::PANEL_HEADER_H))
+                .h(px(dm.panel_header_h))
                 .flex_none()
-                .px(px(Metrics::SPACE_3))
+                .px(px(dm.pad_md))
                 .bg(colors.panel_header_bg)
                 .border_b_1()
                 .border_color(colors.separator)
                 .flex()
                 .items_center()
                 .justify_between()
-                .gap(px(Metrics::SPACE_2))
+                .gap(px(dm.gap_md))
                 .child(
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(Metrics::SPACE_2))
+                        .gap(px(dm.gap_md))
                         .min_w_0()
                         .child(super::history_view::render_pane_mode_toggle(
                             colors,
+                            dm,
                             super::history_view::ResponsePaneMode::Response,
                             input.history_count,
                             cx,
@@ -446,6 +456,7 @@ pub fn render_response_panel(
                                     ResponseViewMode::Pretty,
                                     mode,
                                     colors,
+                                    dm,
                                     cx,
                                 ))
                                 .child(mode_tab(
@@ -454,6 +465,7 @@ pub fn render_response_panel(
                                     ResponseViewMode::Tree,
                                     mode,
                                     colors,
+                                    dm,
                                     cx,
                                 ))
                                 .child(mode_tab(
@@ -462,6 +474,7 @@ pub fn render_response_panel(
                                     ResponseViewMode::Raw,
                                     mode,
                                     colors,
+                                    dm,
                                     cx,
                                 ))
                                 .child(mode_tab(
@@ -470,15 +483,17 @@ pub fn render_response_panel(
                                     ResponseViewMode::Headers,
                                     mode,
                                     colors,
+                                    dm,
                                     cx,
                                 )),
                         )
                         .when(has_response, |el| {
                             el.child(
-                                icon_button(
+                                icon_button_d(
                                     "resp-find-btn",
                                     IconName::Search,
                                     "Find in response (Ctrl+F)",
+                                    dm,
                                 )
                                 .disabled(!can_search)
                                 .on_click(cx.listener(|this, _, window, cx| {
@@ -486,7 +501,7 @@ pub fn render_response_panel(
                                 })),
                             )
                             .child(
-                                icon_button(
+                                icon_button_d(
                                     "resp-copy-btn",
                                     IconName::Copy,
                                     match mode {
@@ -494,6 +509,7 @@ pub fn render_response_panel(
                                         ResponseViewMode::Pretty => "Copy pretty body",
                                         _ => "Copy raw body",
                                     },
+                                    dm,
                                 )
                                 .disabled(!can_copy_body && mode != ResponseViewMode::Headers)
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -633,19 +649,9 @@ pub fn render_response_panel(
             |el, diags| {
                 el.child(
                     div()
-                        .px(px(12.0))
-                        .py(px(4.0))
-                        .bg(rgb(0x1f1c14))
-                        .border_b_1()
-                        .border_color(rgb(0x3f3620))
                         .flex()
                         .flex_col()
-                        .gap(px(2.0))
-                        .children(
-                            diags
-                                .into_iter()
-                                .map(|d| div().text_xs().text_color(colors.warning).child(d)),
-                        ),
+                        .children(diags.into_iter().map(|d| warning_banner(d, colors))),
                 )
             },
         )
@@ -667,12 +673,15 @@ fn mode_tab(
     target: ResponseViewMode,
     current: ResponseViewMode,
     colors: &SurfaceColors,
+    dm: &DensityMetrics,
     cx: &mut Context<super::app::CurlForgeApp>,
 ) -> impl IntoElement {
     let active = target == current;
-    segmented_tab(id, label, active, colors).on_click(cx.listener(move |this, _, window, cx| {
-        this.set_response_view_mode(target, window, cx);
-    }))
+    segmented_tab_d(id, label, active, colors, dm).on_click(cx.listener(
+        move |this, _, window, cx| {
+            this.set_response_view_mode(target, window, cx);
+        },
+    ))
 }
 
 fn render_idle_empty(colors: &SurfaceColors) -> gpui_kit::AnyElement {
@@ -741,17 +750,7 @@ fn render_pretty_body(
             .flex()
             .flex_col()
             .when_some(payload.warning.clone(), |el, msg| {
-                el.child(
-                    div()
-                        .px(px(12.0))
-                        .py(px(5.0))
-                        .bg(rgb(0x1f1c14))
-                        .border_b_1()
-                        .border_color(rgb(0x3f3620))
-                        .text_xs()
-                        .text_color(colors.warning)
-                        .child(msg),
-                )
+                el.child(warning_banner(msg, colors))
             })
             .child(
                 div().flex_1().min_h_0().w_full().child(
@@ -797,6 +796,7 @@ fn render_raw_body(
 
 fn render_tree_body(
     colors: &SurfaceColors,
+    dm: &DensityMetrics,
     request_id: RequestId,
     slot: Option<&RequestResponseSlot>,
     ui: &ResponsePanelUi,
@@ -814,10 +814,11 @@ fn render_tree_body(
         TreeState::Unsupported(msg) => render_message_state(colors, "Tree view unavailable", msg),
         TreeState::Ready(tree) => {
             let row_count = tree.visible_rows().len();
-            let syntax = SyntaxPalette::dark();
+            let syntax = active_syntax_palette();
             let text_muted = colors.text_muted;
             let text_secondary = colors.text_secondary;
             let hover_row = colors.hover_row;
+            let dm_copy = *dm;
 
             let req_for_collapse = request_id.clone();
             let req_for_list = request_id;
@@ -830,9 +831,9 @@ fn render_tree_body(
                 .bg(colors.editor_bg)
                 .child(
                     div()
-                        .h(px(36.0))
+                        .h(px(dm.filter_bar_h))
                         .flex_none()
-                        .px(px(Metrics::SPACE_3))
+                        .px(px(dm.pad_md))
                         .border_b_1()
                         .border_color(colors.separator)
                         .flex()
@@ -840,14 +841,14 @@ fn render_tree_body(
                         .justify_between()
                         .child(
                             div()
-                                .text_size(px(Metrics::FONT_CAPTION))
+                                .text_size(px(dm.font_caption))
                                 .text_color(colors.text_secondary)
                                 .child(format!("{row_count} visible nodes")),
                         )
                         .child(
                             Button::new("tree-collapse-all")
                                 .ghost()
-                                .h(px(Metrics::CONTROL_H))
+                                .h(px(dm.btn_h))
                                 .label("Collapse all")
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.collapse_response_tree(req_for_collapse.clone(), cx);
@@ -896,10 +897,10 @@ fn render_tree_body(
 
                                     div()
                                         .id(("tree-row", idx))
-                                        .h(px(Metrics::RESPONSE_TREE_ROW_H))
+                                        .h(px(dm_copy.response_tree_row_h))
                                         .w_full()
                                         .pl(px(indent_px))
-                                        .pr(px(Metrics::SPACE_2))
+                                        .pr(px(dm_copy.pad_sm))
                                         .flex()
                                         .items_center()
                                         .justify_between()
@@ -943,24 +944,25 @@ fn render_tree_body(
                                                 )
                                                 .child(
                                                     div()
-                                                        .text_size(px(Metrics::FONT_SECONDARY))
+                                                        .text_size(px(dm_copy.font_secondary))
                                                         .font_weight(FontWeight::MEDIUM)
                                                         .text_color(label_color)
                                                         .child(row.label.clone()),
                                                 )
                                                 .child(
                                                     div()
-                                                        .text_size(px(Metrics::FONT_SECONDARY))
+                                                        .text_size(px(dm_copy.font_secondary))
                                                         .text_color(value_color)
                                                         .truncate()
                                                         .child(row.value_preview.clone()),
                                                 ),
                                         )
                                         .child(
-                                            icon_button(
+                                            icon_button_d(
                                                 ("tree-copy", idx),
                                                 IconName::Copy,
                                                 "Copy value",
+                                                &dm_copy,
                                             )
                                             .on_click(
                                                 cx.listener(move |this, _, _, cx| {
@@ -987,6 +989,7 @@ fn render_tree_body(
 
 fn render_headers_body(
     colors: &SurfaceColors,
+    dm: &DensityMetrics,
     resp: &HttpResponse,
     cx: &mut Context<super::app::CurlForgeApp>,
 ) -> gpui_kit::AnyElement {
@@ -995,6 +998,7 @@ fn render_headers_body(
     let content_type = resp.content_type.clone().unwrap_or_else(|| "—".to_string());
     let exit_code = resp.curl_exit_code;
     let is_http_err = resp.is_http_error();
+    let header_name_color = active_syntax_palette().header_name;
 
     div()
         .id("response-headers-scroll")
@@ -1002,36 +1006,36 @@ fn render_headers_body(
         .min_h_0()
         .overflow_y_scroll()
         .bg(colors.editor_bg)
-        .p(px(10.0))
+        .p(px(dm.pad_md))
         .flex()
         .flex_col()
-        .gap(px(8.0))
+        .gap(px(dm.gap_md))
         // Сводка URL и Content-Type.
         .child(
             div()
-                .p(px(8.0))
-                .rounded(px(6.0))
+                .p(px(dm.pad_sm))
+                .rounded(px(Metrics::RADIUS_MD))
                 .bg(colors.panel_header_bg)
                 .border_1()
-                .border_color(colors.border)
+                .border_color(colors.separator)
                 .flex()
                 .flex_col()
-                .gap(px(3.0))
+                .gap(px(dm.gap_sm))
                 .child(
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(8.0))
+                        .gap(px(dm.gap_md))
                         .child(
                             div()
-                                .text_xs()
+                                .text_size(px(dm.font_caption))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(colors.text_muted)
                                 .child("Final URL:"),
                         )
                         .child(
                             div()
-                                .text_xs()
+                                .text_size(px(dm.font_caption))
                                 .text_color(colors.text_secondary)
                                 .truncate()
                                 .child(final_url),
@@ -1041,23 +1045,23 @@ fn render_headers_body(
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(8.0))
+                        .gap(px(dm.gap_md))
                         .child(
                             div()
-                                .text_xs()
+                                .text_size(px(dm.font_caption))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(colors.text_muted)
                                 .child("Content-Type:"),
                         )
                         .child(
                             div()
-                                .text_xs()
+                                .text_size(px(dm.font_caption))
                                 .text_color(colors.text_secondary)
                                 .child(content_type),
                         )
                         .child(
                             div()
-                                .text_xs()
+                                .text_size(px(dm.font_caption))
                                 .text_color(if is_http_err {
                                     colors.warning
                                 } else {
@@ -1071,7 +1075,7 @@ fn render_headers_body(
         .when(headers.is_empty(), |el| {
             el.child(
                 div()
-                    .text_xs()
+                    .text_size(px(dm.font_caption))
                     .text_color(colors.text_muted)
                     .child("No response headers received."),
             )
@@ -1080,9 +1084,9 @@ fn render_headers_body(
             let value_to_copy = header.value.clone();
             div()
                 .id(("resp-header-row", idx))
-                .px(px(8.0))
-                .py(px(4.0))
-                .rounded(px(5.0))
+                .px(px(dm.pad_sm))
+                .py(px(Metrics::SPACE_1))
+                .rounded(px(Metrics::RADIUS_SM))
                 .bg(if idx % 2 == 0 {
                     colors.app_bg
                 } else {
@@ -1091,35 +1095,36 @@ fn render_headers_body(
                 .flex()
                 .items_center()
                 .justify_between()
-                .gap(px(8.0))
+                .gap(px(dm.gap_md))
                 .child(
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(8.0))
+                        .gap(px(dm.gap_md))
                         .min_w_0()
                         .flex_1()
                         .child(
                             div()
                                 .min_w(px(140.0))
-                                .text_xs()
+                                .text_size(px(dm.font_caption))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(0x7aa2f7))
+                                .text_color(header_name_color)
                                 .child(header.name),
                         )
                         .child(
                             div()
-                                .text_xs()
+                                .text_size(px(dm.font_caption))
                                 .text_color(colors.text_primary)
                                 .truncate()
                                 .child(header.value),
                         ),
                 )
                 .child(
-                    icon_button(
+                    icon_button_d(
                         ("copy-header-val", idx),
                         IconName::Copy,
                         "Copy header value",
+                        dm,
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.write_to_clipboard(ClipboardItem::new_string(value_to_copy.clone()));

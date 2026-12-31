@@ -15,18 +15,19 @@ use gpui_kit::{
     },
     div,
     prelude::FluentBuilder,
-    px, rgb,
+    px,
 };
 
 use crate::model::{ProfileId, RequestTemplate, SecretStoreStatus, VariableType};
 
 use super::app::CurlForgeApp;
-use super::components::{empty_state, icon_button, section_header};
-use super::theme::{Metrics, SurfaceColors};
+use super::components::{empty_state, icon_button_d, section_header};
+use super::theme::{DensityMetrics, Metrics, SurfaceColors, active_syntax_palette};
 
 /// Контекстные данные для рендера панели `Variables`.
 pub struct VariablesPanelInput<'a> {
     pub colors: &'a SurfaceColors,
+    pub density: &'a DensityMetrics,
     pub active_request: Option<&'a RequestTemplate>,
     pub var_inputs: &'a HashMap<String, Entity<InputState>>,
     pub secret_status: &'a SecretStoreStatus,
@@ -38,6 +39,8 @@ pub fn render_variables_panel(
     cx: &mut Context<CurlForgeApp>,
 ) -> impl IntoElement + use<> {
     let colors = *input.colors;
+    let dm = *input.density;
+    let var_name_color = active_syntax_palette().variable_fg;
     let Some(req) = input.active_request else {
         return div()
             .size_full()
@@ -46,9 +49,9 @@ pub fn render_variables_panel(
             .flex_col()
             .child(
                 div()
-                    .h(px(Metrics::PANEL_HEADER_H))
+                    .h(px(dm.panel_header_h))
                     .flex_none()
-                    .px(px(Metrics::SPACE_3))
+                    .px(px(dm.pad_md))
                     .bg(colors.panel_header_bg)
                     .border_b_1()
                     .border_color(colors.separator)
@@ -58,8 +61,8 @@ pub fn render_variables_panel(
             )
             .child(empty_state(
                 LucideIcon::Braces,
-                "No request selected",
-                "Select or create a request to manage profiles and variables.",
+                "Variables appear here",
+                "Open a request to switch profiles and edit {{variables}} or secrets.",
                 &colors,
             ))
             .into_any_element();
@@ -112,16 +115,16 @@ pub fn render_variables_panel(
         .flex_col()
         .child(
             div()
-                .h(px(Metrics::PANEL_HEADER_H))
+                .h(px(dm.panel_header_h))
                 .flex_none()
-                .px(px(Metrics::SPACE_3))
+                .px(px(dm.pad_md))
                 .bg(colors.panel_header_bg)
                 .border_b_1()
                 .border_color(colors.separator)
                 .flex()
                 .items_center()
                 .justify_between()
-                .gap(px(Metrics::SPACE_2))
+                .gap(px(dm.gap_md))
                 .child(section_header("VARIABLES", Some(active_count), &colors))
                 .when(missing_count > 0 && !secrets_loading, |el| {
                     el.child(
@@ -132,28 +135,28 @@ pub fn render_variables_panel(
                             .bg(colors.warning_bg)
                             .border_1()
                             .border_color(colors.warning_border)
-                            .text_size(px(11.0))
+                            .text_size(px(dm.font_caption))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(colors.warning)
                             .child(format!("{missing_count} empty")),
                     )
                 }),
         )
-        // Профиль: удобный переключатель 36 px и меню управления 32×32 px.
+        // Профиль: удобный переключатель и меню управления.
         .child(
             div()
                 .flex_none()
-                .px(px(Metrics::SPACE_3))
-                .py(px(Metrics::SPACE_2))
+                .px(px(dm.pad_md))
+                .py(px(dm.pad_sm))
                 .border_b_1()
                 .border_color(colors.separator)
                 .bg(colors.app_bg)
                 .flex()
                 .flex_col()
-                .gap(px(4.0))
+                .gap(px(dm.gap_sm))
                 .child(
                     div()
-                        .text_size(px(11.0))
+                        .text_size(px(dm.font_caption))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(colors.text_muted)
                         .child("ACTIVE PROFILE"),
@@ -162,12 +165,12 @@ pub fn render_variables_panel(
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(Metrics::SPACE_1))
+                        .gap(px(dm.gap_sm))
                         .child(
                             div().flex_1().min_w_0().child(
                                 Button::new("profile-switcher-btn")
                                     .secondary()
-                                    .h(px(Metrics::INPUT_H))
+                                    .h(px(dm.input_h))
                                     .w_full()
                                     .icon(LucideIcon::Layers)
                                     .label(active_profile_name)
@@ -196,10 +199,11 @@ pub fn render_variables_panel(
                             ),
                         )
                         .child(
-                            icon_button(
+                            icon_button_d(
                                 "profile-actions-btn",
                                 LucideIcon::Ellipsis,
                                 "Manage profiles",
+                                &dm,
                             )
                             .dropdown_menu(move |menu, _, _| {
                                 let a1 = app_for_menu.clone();
@@ -291,22 +295,28 @@ pub fn render_variables_panel(
             el.child(
                 div()
                     .flex_none()
-                    .px(px(Metrics::SPACE_3))
-                    .py(px(Metrics::SPACE_2))
+                    .w_full()
+                    .min_w_0()
+                    .px(px(dm.pad_md))
+                    .py(px(dm.pad_sm))
                     .bg(colors.warning_bg)
                     .border_b_1()
                     .border_color(colors.warning_border)
                     .flex()
                     .items_start()
-                    .gap(px(Metrics::SPACE_2))
+                    .gap(px(dm.gap_md))
                     .child(
                         Icon::new(LucideIcon::ShieldAlert)
                             .size(px(Metrics::ICON_SM))
+                            .mt(px(1.0))
+                            .flex_none()
                             .text_color(colors.warning),
                     )
                     .child(
                         div()
-                            .text_size(px(Metrics::FONT_CAPTION))
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(dm.font_caption))
                             .text_color(colors.warning)
                             .child(format!(
                                 "Keyring unavailable — Secret values stay in memory only. ({reason})"
@@ -344,10 +354,10 @@ pub fn render_variables_panel(
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scroll()
-                .p(px(Metrics::SPACE_3))
+                .p(px(dm.pad_md))
                 .flex()
                 .flex_col()
-                .gap(px(Metrics::SPACE_3))
+                .gap(px(dm.gap_md))
                 .when(
                     active_vars.is_empty() && unused_vars.is_empty() && undefined_vars.is_empty(),
                     |el| {
@@ -401,23 +411,23 @@ pub fn render_variables_panel(
 
                         div()
                             .id(("var-row", idx))
-                            .pb(px(Metrics::SPACE_2))
+                            .pb(px(dm.pad_sm))
                             .border_b_1()
                             .border_color(colors.separator)
                             .flex()
                             .flex_col()
-                            .gap(px(6.0))
+                            .gap(px(dm.gap_sm))
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
                                     .justify_between()
-                                    .gap(px(Metrics::SPACE_2))
+                                    .gap(px(dm.gap_md))
                                     .child(
                                         div()
                                             .flex()
                                             .items_center()
-                                            .gap(px(6.0))
+                                            .gap(px(dm.gap_sm))
                                             .min_w_0()
                                             .child(
                                                 Icon::new(icon_for_type(var_type))
@@ -430,9 +440,9 @@ pub fn render_variables_panel(
                                             )
                                             .child(
                                                 div()
-                                                    .text_size(px(Metrics::FONT_SECONDARY))
+                                                    .text_size(px(dm.font_secondary))
                                                     .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(rgb(0x67e8f9))
+                                                    .text_color(var_name_color)
                                                     .truncate()
                                                     .child(format!("{{{{{name}}}}}")),
                                             ),
@@ -441,12 +451,12 @@ pub fn render_variables_panel(
                                         div()
                                             .flex()
                                             .items_center()
-                                            .gap(px(Metrics::SPACE_1))
+                                            .gap(px(dm.gap_sm))
                                             .child(
                                                 Button::new(("var-type-btn", idx))
                                                     .ghost()
-                                                    .h(px(24.0))
-                                                    .px(px(6.0))
+                                                    .h(px(dm.btn_h))
+                                                    .px(px(dm.pad_sm))
                                                     .label(var_type.label())
                                                     .dropdown_caret(true)
                                                     .tooltip("Change variable type")
@@ -475,10 +485,11 @@ pub fn render_variables_panel(
                                                     }),
                                             )
                                             .child(
-                                                icon_button(
+                                                icon_button_d(
                                                     ("rename-var", idx),
                                                     LucideIcon::Pencil,
                                                     "Rename variable",
+                                                    &dm,
                                                 )
                                                 .on_click(cx.listener(
                                                     move |this, _, window, cx| {
@@ -495,6 +506,7 @@ pub fn render_variables_panel(
                             .when_some(input_entity, |el, input| {
                                 el.child(
                                     Input::new(&input)
+                                        .h(px(dm.input_h))
                                         .when(is_secret, |inp| inp.mask_toggle())
                                         .when(!is_secret, |inp| inp.cleanable(true)),
                                 )
@@ -625,16 +637,17 @@ pub fn render_variables_panel(
                                             )
                                             .child(
                                                 div()
-                                                    .text_size(px(11.0))
+                                                    .text_size(px(dm.font_caption))
                                                     .text_color(colors.text_muted)
                                                     .child(format!("({})", var_type.label())),
                                             ),
                                     )
                                     .child(
-                                        icon_button(
+                                        icon_button_d(
                                             ("remove-unused", idx),
                                             LucideIcon::Trash,
                                             "Remove unused variable from all profiles",
+                                            &dm,
                                         )
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.remove_unused_variable(&name_for_remove, cx);

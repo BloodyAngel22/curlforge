@@ -10,7 +10,7 @@ use gpui_kit::{
         input::{Input, InputState},
         kbd::Kbd,
     },
-    div, hsla,
+    div,
     prelude::FluentBuilder,
     px,
 };
@@ -18,7 +18,7 @@ use gpui_kit::{
 use super::app::CurlForgeApp;
 use super::commands::{CommandCandidate, QuickSearchItem};
 use super::components::icon_button;
-use super::theme::{Metrics, SurfaceColors};
+use super::theme::{Metrics, SurfaceColors, transparent};
 
 /// Отрисовывает оверлей быстрого поиска запросов (`Ctrl+P`).
 pub fn render_quick_search_overlay(
@@ -83,13 +83,13 @@ pub fn render_quick_search_overlay(
                     .bg(if is_selected {
                         colors.active_row
                     } else {
-                        hsla(0.0, 0.0, 0.0, 0.0)
+                        transparent()
                     })
                     .border_l_2()
                     .border_color(if is_selected {
                         colors.accent
                     } else {
-                        hsla(0.0, 0.0, 0.0, 0.0)
+                        transparent()
                     })
                     .when(!is_selected, |el| el.hover(|s| s.bg(colors.hover_row)))
                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -216,7 +216,7 @@ pub fn render_command_palette_overlay(
                     .bg(if is_selected {
                         colors.active_row
                     } else {
-                        hsla(0.0, 0.0, 0.0, 0.0)
+                        transparent()
                     })
                     .border_l_2()
                     .border_color(if is_selected {
@@ -226,7 +226,7 @@ pub fn render_command_palette_overlay(
                             colors.border
                         }
                     } else {
-                        hsla(0.0, 0.0, 0.0, 0.0)
+                        transparent()
                     })
                     .when(enabled && !is_selected, |el| {
                         el.hover(|s| s.bg(colors.hover_row))
@@ -250,7 +250,7 @@ pub fn render_command_palette_overlay(
                                     .bg(colors.sidebar_bg)
                                     .border_1()
                                     .border_color(colors.separator)
-                                    .text_size(px(11.0))
+                                    .text_size(px(Metrics::FONT_CAPTION))
                                     .text_color(if enabled {
                                         colors.text_muted
                                     } else {

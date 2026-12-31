@@ -1,7 +1,8 @@
 //! Переиспользуемые базовые элементы интерфейса CurlForge поверх GPUI Kit.
 //!
 //! Модуль не создаёт отдельный UI-фреймворк, а фиксирует единые размеры интерактивных
-//! областей, отступы, контраст, индикаторы состояния и оболочку диалогов.
+//! областей (с учётом `DensityMetrics`), отступы, контраст, категории диалогов
+//! (`Small`, `Medium`, `LargeWorkspace`), индикаторы состояния и оболочку модальных окон.
 
 use gpui_kit::{
     AnyElement, ElementId, FocusHandle, FontWeight, Hsla, InteractiveElement, IntoElement,
@@ -16,7 +17,7 @@ use gpui_kit::{
     px,
 };
 
-use super::theme::{Metrics, SurfaceColors};
+use super::theme::{DensityMetrics, Metrics, SurfaceColors, transparent};
 
 /// Тип временного уведомления (Toast).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,7 +28,31 @@ pub enum ToastKind {
     Error,
 }
 
-/// Кнопка только с иконкой и гарантированной областью нажатия `32 × 32 px`.
+/// Категории размеров модальных окон, адаптирующиеся к ширине клиентской области.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum DialogSize {
+    /// Короткие подтверждения, переименование, закрытие с несохранёнными изменениями.
+    Small,
+    /// Формы средней сложности (переменная, установка адаптера, список адаптеров).
+    Medium,
+    /// Сложные рабочие пространства (Import request, Settings) — 85–92% окна.
+    LargeWorkspace,
+}
+
+impl DialogSize {
+    /// Возвращает адаптивную ширину диалога (в логических пикселях) для текущей ширины окна.
+    pub fn width_for(self, viewport_w: f32) -> f32 {
+        let safe_w = (viewport_w - 32.0).max(320.0);
+        match self {
+            Self::Small => 440.0_f32.min(safe_w),
+            Self::Medium => 720.0_f32.min(safe_w),
+            Self::LargeWorkspace => (viewport_w * 0.9).clamp(640.0, 1800.0).min(safe_w),
+        }
+    }
+}
+
+/// Кнопка только с иконкой и гарантированной областью нажатия (`>= 28×28 px` даже в Compact).
 pub fn icon_button(
     id: impl Into<ElementId>,
     icon: impl Into<Icon>,
@@ -42,7 +67,23 @@ pub fn icon_button(
         .accessibility_label(tip)
 }
 
-/// Компактная кнопка панели инструментов высотой `32 px` с текстом и иконкой.
+/// Кнопка только с иконкой, учитывающая выбранную плотность интерфейса.
+pub fn icon_button_d(
+    id: impl Into<ElementId>,
+    icon: impl Into<Icon>,
+    tooltip: impl Into<SharedString>,
+    dm: &DensityMetrics,
+) -> Button {
+    let tip = tooltip.into();
+    Button::new(id)
+        .ghost()
+        .size(px(dm.icon_btn))
+        .icon(icon.into())
+        .tooltip(tip.clone())
+        .accessibility_label(tip)
+}
+
+/// Компактная кнопка панели инструментов с текстом и иконкой.
 pub fn toolbar_button(
     id: impl Into<ElementId>,
     icon: impl Into<Icon>,
@@ -58,7 +99,24 @@ pub fn toolbar_button(
         .tooltip(tooltip)
 }
 
-/// Заметная основная кнопка действия высотой `36 px` (например, `Send`).
+/// Кнопка панели инструментов, масштабируемая выбранной плотностью.
+pub fn toolbar_button_d(
+    id: impl Into<ElementId>,
+    icon: impl Into<Icon>,
+    label: impl Into<SharedString>,
+    tooltip: impl Into<SharedString>,
+    dm: &DensityMetrics,
+) -> Button {
+    Button::new(id)
+        .ghost()
+        .h(px(dm.btn_h))
+        .px(px(dm.pad_sm + 2.0))
+        .icon(icon.into())
+        .label(label)
+        .tooltip(tooltip)
+}
+
+/// Заметная основная кнопка действия (например, `Send`).
 pub fn primary_action_button(
     id: impl Into<ElementId>,
     icon: impl Into<Icon>,
@@ -74,7 +132,7 @@ pub fn primary_action_button(
         .tooltip(tooltip)
 }
 
-/// Кнопка отмены выполнения или опасного действия высотой `36 px`.
+/// Кнопка отмены выполнения или опасного действия.
 pub fn danger_action_button(
     id: impl Into<ElementId>,
     icon: impl Into<Icon>,
@@ -133,9 +191,9 @@ pub fn status_badge(
         .px(px(8.0))
         .py(px(2.0))
         .rounded(px(Metrics::RADIUS_SM))
-        .bg(hsla(color.h, color.s, color.l, 0.16))
+        .bg(hsla(color.h, color.s, color.l, 0.14))
         .border_1()
-        .border_color(hsla(color.h, color.s, color.l, 0.32))
+        .border_color(hsla(color.h, color.s, color.l, 0.34))
         .flex()
         .items_center()
         .gap(px(5.0))
@@ -151,6 +209,36 @@ pub fn status_badge(
         )
 }
 
+/// Единый баннер предупреждения, использующий семантические токены активной темы.
+pub fn warning_banner(message: impl Into<SharedString>, colors: &SurfaceColors) -> gpui_kit::Div {
+    div()
+        .w_full()
+        .min_w_0()
+        .px(px(Metrics::SPACE_3))
+        .py(px(6.0))
+        .bg(colors.warning_bg)
+        .border_b_1()
+        .border_color(colors.warning_border)
+        .flex()
+        .items_start()
+        .gap(px(Metrics::SPACE_2))
+        .child(
+            Icon::new(LucideIcon::ShieldAlert)
+                .size(px(Metrics::ICON_SM))
+                .mt(px(1.0))
+                .flex_none()
+                .text_color(colors.warning),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_size(px(Metrics::FONT_CAPTION))
+                .text_color(colors.warning)
+                .child(message.into()),
+        )
+}
+
 /// Вкладка сегментированного переключателя с чёткой границей активного состояния.
 pub fn segmented_tab(
     id: impl Into<ElementId>,
@@ -158,27 +246,40 @@ pub fn segmented_tab(
     active: bool,
     colors: &SurfaceColors,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
+    segmented_tab_d(
+        id,
+        label,
+        active,
+        colors,
+        &DensityMetrics::for_density(Default::default()),
+    )
+}
+
+/// Вкладка сегментированного переключателя с учётом плотности интерфейса.
+pub fn segmented_tab_d(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    active: bool,
+    colors: &SurfaceColors,
+    dm: &DensityMetrics,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
     div()
         .id(id)
-        .h(px(30.0))
-        .px(px(10.0))
+        .h(px(dm.tab_h))
+        .px(px(dm.pad_sm + 2.0))
         .rounded(px(Metrics::RADIUS_MD))
         .cursor_pointer()
         .flex()
         .items_center()
         .justify_center()
         .border_1()
-        .border_color(if active {
-            colors.border
-        } else {
-            hsla(0.0, 0.0, 0.0, 0.0)
-        })
+        .border_color(if active { colors.border } else { transparent() })
         .bg(if active {
             colors.active_row
         } else {
-            hsla(0.0, 0.0, 0.0, 0.0)
+            transparent()
         })
-        .text_size(px(Metrics::FONT_SECONDARY))
+        .text_size(px(dm.font_secondary))
         .font_weight(if active {
             FontWeight::SEMIBOLD
         } else {
@@ -225,7 +326,7 @@ pub fn checkbox_row(
             colors.accent_soft
         }
     } else {
-        colors.editor_bg
+        colors.input_bg
     };
 
     div()
@@ -305,7 +406,7 @@ pub fn empty_state(
         )
         .child(
             div()
-                .max_w(px(360.0))
+                .max_w(px(380.0))
                 .text_size(px(Metrics::FONT_SECONDARY))
                 .text_color(colors.text_muted)
                 .child(subtitle.into()),
@@ -418,6 +519,7 @@ pub fn modal_shell(
     div()
         .w(px(width))
         .max_w_full()
+        .max_h_full()
         .p(px(Metrics::SPACE_4))
         .rounded(px(Metrics::RADIUS_DIALOG))
         .bg(colors.elevated_bg)
@@ -429,6 +531,7 @@ pub fn modal_shell(
         .gap(px(Metrics::SPACE_3))
         .child(
             div()
+                .flex_none()
                 .flex()
                 .items_center()
                 .justify_between()
@@ -448,7 +551,7 @@ pub fn modal_shell(
                         })
                         .child(
                             div()
-                                .text_size(px(15.0))
+                                .text_size(px(Metrics::FONT_DIALOG_TITLE))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(colors.text_primary)
                                 .truncate()
@@ -460,9 +563,10 @@ pub fn modal_shell(
                         .on_click(on_close),
                 ),
         )
-        .child(div().w_full().min_w_0().child(body))
+        .child(div().w_full().min_w_0().min_h_0().flex_1().child(body))
         .child(
             div()
+                .flex_none()
                 .pt(px(Metrics::SPACE_1))
                 .flex()
                 .items_center()

@@ -16,13 +16,14 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use super::ids::{CollectionId, ProfileId, RequestId, VariableId, new_secret_ref};
 use super::request::{
-    CollectionMeta, Profile, RequestMeta, RequestTemplate, ResponseLayoutMode, WorkspaceState,
+    AppearanceMode, AppearanceSettings, CollectionMeta, InterfaceDensity, Profile, RequestMeta,
+    RequestTemplate, ResponseLayoutMode, WorkspaceState, clamp_editor_font_size,
 };
 use super::secrets::{SecretBackend, SecretError, SecretStoreStatus};
 use super::variable::{VariableDefinition, VariableType, VariableValue};
 
 /// Актуальная версия схемы SQLite.
-pub const LATEST_SCHEMA_VERSION: i32 = 2;
+pub const LATEST_SCHEMA_VERSION: i32 = 3;
 
 /// Предупреждение о проблеме с защищённым хранилищем секретов (без значений секретов).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -188,6 +189,16 @@ const MIGRATIONS: &[(i32, &str, &str)] = &[(
     CREATE INDEX idx_history_request_time ON execution_history(request_id, started_at_ms DESC, id DESC);
     CREATE INDEX idx_history_time ON execution_history(started_at_ms ASC, id ASC);
     CREATE INDEX idx_history_pinned ON execution_history(pinned, started_at_ms ASC);
+    ",
+), (
+    3,
+    "stage6_appearance_settings",
+    "
+    ALTER TABLE workspace_state ADD COLUMN appearance_mode TEXT NOT NULL DEFAULT 'dark';
+    ALTER TABLE workspace_state ADD COLUMN light_theme_id TEXT NOT NULL DEFAULT 'github-light';
+    ALTER TABLE workspace_state ADD COLUMN dark_theme_id TEXT NOT NULL DEFAULT 'graphite-dark';
+    ALTER TABLE workspace_state ADD COLUMN density TEXT NOT NULL DEFAULT 'comfortable';
+    ALTER TABLE workspace_state ADD COLUMN editor_font_size REAL NOT NULL DEFAULT 14.0;
     ",
 )];
 
@@ -465,7 +476,9 @@ impl SqliteStorage {
             .query_row(
                 "SELECT active_request_id, left_panel_open, right_panel_open,
                         left_panel_width, right_panel_width, response_layout,
-                        editor_split_size, h_split_size
+                        editor_split_size, h_split_size,
+                        appearance_mode, light_theme_id, dark_theme_id,
+                        density, editor_font_size
                  FROM workspace_state
                  WHERE id = 1",
                 [],
@@ -474,6 +487,11 @@ impl SqliteStorage {
                     let left_open: i64 = row.get(1)?;
                     let right_open: i64 = row.get(2)?;
                     let layout: String = row.get(5)?;
+                    let appearance_mode: String = row.get(8)?;
+                    let light_theme_id: String = row.get(9)?;
+                    let dark_theme_id: String = row.get(10)?;
+                    let density: String = row.get(11)?;
+                    let editor_font_size: f64 = row.get(12)?;
                     Ok(WorkspaceState {
                         active_request_id: active_req.map(RequestId::from_raw),
                         left_panel_open: left_open != 0,
@@ -483,6 +501,13 @@ impl SqliteStorage {
                         response_layout: ResponseLayoutMode::from_db_str(&layout),
                         editor_split_size: row.get::<_, f64>(6)? as f32,
                         h_split_size: row.get::<_, f64>(7)? as f32,
+                        appearance: AppearanceSettings {
+                            mode: AppearanceMode::from_db_str(&appearance_mode),
+                            light_theme_id,
+                            dark_theme_id,
+                            density: InterfaceDensity::from_db_str(&density),
+                            editor_font_size: clamp_editor_font_size(editor_font_size as f32),
+                        },
                     })
                 },
             )
@@ -496,15 +521,18 @@ impl SqliteStorage {
         })
     }
 
-    /// Сохраняет состояние видимости панелей, их размеры, компоновку и активный запрос.
+    /// Сохраняет состояние видимости панелей, их размеры, компоновку, внешний вид и активный запрос.
     pub fn save_workspace_state(&self, state: &WorkspaceState) -> Result<(), StorageError> {
         let active_id = state.active_request_id.as_ref().map(RequestId::as_str);
+        let font_size = clamp_editor_font_size(state.appearance.editor_font_size);
         self.conn.execute(
             "INSERT INTO workspace_state (
                 id, active_request_id, left_panel_open, right_panel_open,
                 left_panel_width, right_panel_width, response_layout,
-                editor_split_size, h_split_size
-            ) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                editor_split_size, h_split_size,
+                appearance_mode, light_theme_id, dark_theme_id,
+                density, editor_font_size
+            ) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
             ON CONFLICT(id) DO UPDATE SET
                 active_request_id = excluded.active_request_id,
                 left_panel_open   = excluded.left_panel_open,
@@ -513,7 +541,12 @@ impl SqliteStorage {
                 right_panel_width = excluded.right_panel_width,
                 response_layout   = excluded.response_layout,
                 editor_split_size = excluded.editor_split_size,
-                h_split_size      = excluded.h_split_size",
+                h_split_size      = excluded.h_split_size,
+                appearance_mode   = excluded.appearance_mode,
+                light_theme_id    = excluded.light_theme_id,
+                dark_theme_id     = excluded.dark_theme_id,
+                density           = excluded.density,
+                editor_font_size  = excluded.editor_font_size",
             params![
                 active_id,
                 i64::from(state.left_panel_open),
@@ -523,6 +556,11 @@ impl SqliteStorage {
                 state.response_layout.as_db_str(),
                 f64::from(state.editor_split_size),
                 f64::from(state.h_split_size),
+                state.appearance.mode.as_db_str(),
+                state.appearance.light_theme_id,
+                state.appearance.dark_theme_id,
+                state.appearance.density.as_db_str(),
+                f64::from(font_size),
             ],
         )?;
         Ok(())
@@ -1643,6 +1681,51 @@ mod tests {
     }
 
     #[test]
+    fn migrates_v2_database_to_v3_preserving_data_and_defaulting_to_graphite_dark() {
+        let dir = temp_dir("migrate_v2_v3");
+        let db_path = dir.join("curlforge.sqlite3");
+        let secrets = Arc::new(MockSecretBackend::available());
+
+        // Manually build a v2 database without Stage 6 appearance columns.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(MIGRATIONS[0].2).unwrap();
+            conn.execute_batch(MIGRATIONS[1].2).unwrap();
+            conn.execute(
+                "INSERT INTO workspace_state (id, left_panel_open, right_panel_open, left_panel_width, right_panel_width, response_layout, editor_split_size, h_split_size)
+                 VALUES (1, 1, 0, 275.0, 310.0, 'right', 420.0, 580.0)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO requests (id, name, template, sort_order, created_at, updated_at)
+                 VALUES ('req-legacy-1', 'Legacy Req', 'curl https://example.com', 0, 1, 1)",
+                [],
+            )
+            .unwrap();
+            conn.pragma_update(None, "user_version", 2).unwrap();
+        }
+
+        let storage = SqliteStorage::open_at(&db_path, secrets).unwrap();
+        assert_eq!(storage.schema_version().unwrap(), LATEST_SCHEMA_VERSION);
+        let meta = storage.load_workspace_metadata().unwrap();
+        assert_eq!(meta.requests.len(), 1);
+        assert_eq!(meta.requests[0].name, "Legacy Req");
+        assert_eq!(meta.workspace_state.left_panel_width, 275.0);
+        assert_eq!(
+            meta.workspace_state.response_layout,
+            ResponseLayoutMode::Right
+        );
+        assert!(!meta.workspace_state.right_panel_open);
+        assert_eq!(
+            meta.workspace_state.appearance,
+            AppearanceSettings::default()
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn saves_and_restores_request_profiles_and_never_writes_plaintext_secrets() {
         let dir = temp_dir("secrets");
         let db_path = dir.join("curlforge.sqlite3");
@@ -1908,6 +1991,13 @@ mod tests {
             response_layout: ResponseLayoutMode::Right,
             editor_split_size: 400.0,
             h_split_size: 620.0,
+            appearance: AppearanceSettings {
+                mode: AppearanceMode::System,
+                light_theme_id: "catppuccin-latte".into(),
+                dark_theme_id: "tokyo-night".into(),
+                density: InterfaceDensity::Compact,
+                editor_font_size: 16.0,
+            },
         };
         worker
             .save_workspace_state(state.clone())

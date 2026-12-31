@@ -60,7 +60,10 @@ icon_assets!(
         Settings2,
         Pin,
         ArrowLeft,
-        Check
+        Check,
+        Download,
+        Puzzle,
+        Monitor
     ]
 );
 
@@ -112,11 +115,11 @@ fn main() {
 
         let window_bounds = WindowBounds::Windowed(bounds(
             gpui_kit::point(px(120.0), px(80.0)),
-            size(px(1360.0), px(820.0)),
+            size(px(1400.0), px(860.0)),
         ));
         let options = WindowOptions {
             window_bounds: Some(window_bounds),
-            window_min_size: Some(size(px(960.0), px(600.0))),
+            window_min_size: Some(size(px(1024.0), px(640.0))),
             ..Default::default()
         };
 
@@ -126,4 +129,50 @@ fn main() {
         })
         .detach_and_log_err(cx);
     });
+}
+
+#[cfg(test)]
+mod asset_tests {
+    use super::*;
+
+    #[test]
+    fn all_custom_and_appearance_icons_load_from_curlforge_assets() {
+        let required = [
+            "icons/download.svg",
+            "icons/puzzle.svg",
+            "icons/monitor.svg",
+            "icons/sun.svg",
+            "icons/moon.svg",
+            "icons/palette.svg",
+            "icons/calendar.svg",
+            "icons/calendar-clock.svg",
+            "icons/git-compare-arrows.svg",
+            "icons/settings-2.svg",
+            "icons/pin.svg",
+            "icons/arrow-left.svg",
+            "icons/check.svg",
+            "icons/braces.svg",
+            "icons/send.svg",
+            "icons/trash.svg",
+            "icons/wand-sparkles.svg",
+            "icons/folder-plus.svg",
+            "icons/lock.svg",
+            "icons/shield-alert.svg",
+            "icons/command.svg",
+            "icons/keyboard.svg",
+            "icons/info.svg",
+            "icons/layers.svg",
+            "icons/columns-2.svg",
+            "icons/rows-2.svg",
+        ];
+        for path in required {
+            let loaded = CurlForgeAssets
+                .load(path)
+                .unwrap_or_else(|e| panic!("failed loading {path}: {e}"));
+            assert!(
+                loaded.is_some(),
+                "icon asset '{path}' is missing from CurlForgeAssets (add to ExtraIcons in src/main.rs)"
+            );
+        }
+    }
 }

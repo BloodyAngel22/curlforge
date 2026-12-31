@@ -17,7 +17,7 @@ use gpui_kit::{
 
 use crate::model::{ResponseTokenKind, tokenize_json_slice, tokenize_xml_slice};
 
-use super::theme::SyntaxPalette;
+use super::theme::{SyntaxPalette, active_syntax_palette};
 
 /// Создаёт фабрику подсветки для ответов JSON и XML.
 pub fn response_highlighter_factory() -> InputHighlighterFactory {
@@ -45,7 +45,6 @@ impl ResponseLang {
 
 struct ResponseHighlighter {
     lang: ResponseLang,
-    palette: SyntaxPalette,
     rope: Rope,
 }
 
@@ -53,51 +52,51 @@ impl ResponseHighlighter {
     fn new(lang: ResponseLang) -> Self {
         Self {
             lang,
-            palette: SyntaxPalette::dark(),
             rope: Rope::new(),
         }
     }
 
     fn style_for(&self, kind: ResponseTokenKind) -> HighlightStyle {
+        let palette = active_syntax_palette();
         match kind {
             ResponseTokenKind::Plain => HighlightStyle {
-                color: Some(self.palette.plain),
+                color: Some(palette.plain),
                 ..Default::default()
             },
             ResponseTokenKind::Key => HighlightStyle {
-                color: Some(self.palette.json_key),
+                color: Some(palette.json_key),
                 ..Default::default()
             },
             ResponseTokenKind::String => HighlightStyle {
-                color: Some(self.palette.string),
+                color: Some(palette.string),
                 ..Default::default()
             },
             ResponseTokenKind::Number => HighlightStyle {
-                color: Some(self.palette.number),
+                color: Some(palette.number),
                 ..Default::default()
             },
             ResponseTokenKind::Boolean => HighlightStyle {
-                color: Some(self.palette.json_bool),
+                color: Some(palette.json_bool),
                 ..Default::default()
             },
             ResponseTokenKind::Null => HighlightStyle {
-                color: Some(self.palette.json_null),
+                color: Some(palette.json_null),
                 ..Default::default()
             },
             ResponseTokenKind::Punctuation => HighlightStyle {
-                color: Some(self.palette.text_dim()),
+                color: Some(palette.text_dim()),
                 ..Default::default()
             },
             ResponseTokenKind::Tag => HighlightStyle {
-                color: Some(self.palette.xml_tag),
+                color: Some(palette.xml_tag),
                 ..Default::default()
             },
             ResponseTokenKind::Attribute => HighlightStyle {
-                color: Some(self.palette.xml_attr),
+                color: Some(palette.xml_attr),
                 ..Default::default()
             },
             ResponseTokenKind::Comment => HighlightStyle {
-                color: Some(self.palette.comment),
+                color: Some(palette.comment),
                 ..Default::default()
             },
         }

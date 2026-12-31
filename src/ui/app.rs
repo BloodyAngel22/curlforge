@@ -30,10 +30,11 @@ use gpui_kit::{
 };
 
 use crate::model::{
-    CollectionId, CollectionMeta, CreateVariableOutcome, ExecutionError, ExecutionErrorKind,
-    HistoryDirection, ProfileId, RequestId, RequestMeta, RequestSavePayload, RequestTemplate,
-    ResponseLayoutMode, SecretStoreStatus, SqliteStorage, StorageError, StorageWorker, VariableId,
-    VariableType, WorkspaceStore, apply_secret_sync_to_request, execute_prepared_request,
+    AppearanceMode, AppearanceSettings, CollectionId, CollectionMeta, CreateVariableOutcome,
+    ExecutionError, ExecutionErrorKind, HistoryDirection, InterfaceDensity, ProfileId, RequestId,
+    RequestMeta, RequestSavePayload, RequestTemplate, ResponseLayoutMode, SecretStoreStatus,
+    SqliteStorage, StorageError, StorageWorker, VariableId, VariableType, WorkspaceStore,
+    apply_secret_sync_to_request, clamp_editor_font_size, execute_prepared_request,
     format_duration_display, prepare_request, redact_text, unique_copy_name,
     validate_variable_name,
 };
@@ -48,8 +49,8 @@ use super::commands::{
     ToggleLayoutAction, ToggleLeftPanel, ToggleRightPanel,
 };
 use super::components::{
-    ToastKind, danger_action_button, empty_state, icon_button, modal_shell, primary_action_button,
-    segmented_tab, toast_banner, toolbar_button,
+    DialogSize, ToastKind, empty_state, icon_button_d, modal_shell, primary_action_button,
+    segmented_tab_d, toast_banner, toolbar_button_d,
 };
 use super::highlighter::curl_highlighter_factory;
 use super::history_view::{HistoryUiState, ResponsePaneMode, render_history_panel};
@@ -60,7 +61,9 @@ use super::response_view::{
 };
 use super::settings_view::{SettingsTab, render_settings_modal};
 use super::sidebar::{SidebarRenderInput, render_sidebar};
-use super::theme::{Metrics, SurfaceColors, apply_dark_theme};
+use super::theme::{
+    DensityMetrics, Metrics, SurfaceColors, apply_appearance, resolve_active_theme,
+};
 use super::variables_panel::{VariablesPanelInput, icon_for_type, render_variables_panel};
 
 /// Задержка автосохранения (debounce) для частых текстовых правок и изменения размеров панелей.
@@ -286,6 +289,8 @@ pub struct CurlForgeApp {
     pub(super) history_ui: HistoryUiState,
     pub(super) active_execution: Option<ActiveExecution>,
     _view_build_task: Option<Task<()>>,
+    pub(super) system_is_dark: bool,
+    _appearance_subscription: Subscription,
     _quit_subscription: Subscription,
 }
 
@@ -297,8 +302,6 @@ impl CurlForgeApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        apply_dark_theme(cx);
-
         let (storage_worker, store, storage_init_error, secret_status) = match storage_init {
             Ok((_path, storage)) => {
                 let status = storage.secret_status();
@@ -364,7 +367,6 @@ impl CurlForgeApp {
     /// Создаёт окно в памяти без диска (используется в UI-тестах).
     #[cfg(test)]
     pub fn new_in_memory(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        apply_dark_theme(cx);
         let secrets = std::sync::Arc::new(crate::model::MockSecretBackend::available());
         let storage = SqliteStorage::open_in_memory(secrets).expect("in-memory sqlite should open");
         let status = storage.secret_status();
@@ -385,7 +387,6 @@ impl CurlForgeApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        apply_dark_theme(cx);
         let status = storage.secret_status();
         let meta = storage
             .load_workspace_metadata()
@@ -422,6 +423,26 @@ impl CurlForgeApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let system_is_dark = matches!(
+            window.appearance(),
+            gpui_kit::WindowAppearance::Dark | gpui_kit::WindowAppearance::VibrantDark
+        );
+        apply_appearance(&store.workspace_state().appearance, system_is_dark, cx);
+
+        let appearance_subscription = cx.observe_window_appearance(window, |this, window, cx| {
+            let sys_dark = matches!(
+                window.appearance(),
+                gpui_kit::WindowAppearance::Dark | gpui_kit::WindowAppearance::VibrantDark
+            );
+            if this.system_is_dark != sys_dark {
+                this.system_is_dark = sys_dark;
+                if this.store.workspace_state().appearance.mode == AppearanceMode::System {
+                    apply_appearance(&this.store.workspace_state().appearance, sys_dark, cx);
+                }
+                cx.notify();
+            }
+        });
+
         let initial_template = store
             .active_request()
             .map_or_else(String::new, |r| r.template.clone());
@@ -640,6 +661,8 @@ impl CurlForgeApp {
             history_ui: HistoryUiState::default(),
             active_execution: None,
             _view_build_task: None,
+            system_is_dark,
+            _appearance_subscription: appearance_subscription,
             _quit_subscription: quit_subscription,
         };
         app.sync_variable_inputs(window, cx);
@@ -3363,12 +3386,129 @@ impl CurlForgeApp {
     }
 
     // -------------------------------------------------------------------------
+    // Настройки внешнего вида, тем, плотности и размера шрифта редактора
+    // -------------------------------------------------------------------------
+
+    /// Переключает режим `System` / `Light` / `Dark` и применяет тему без сброса состояния.
+    pub(super) fn set_appearance_mode(
+        &mut self,
+        mode: AppearanceMode,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.system_is_dark = matches!(
+            window.appearance(),
+            gpui_kit::WindowAppearance::Dark | gpui_kit::WindowAppearance::VibrantDark
+        );
+        self.store.workspace_state_mut().appearance.mode = mode;
+        apply_appearance(
+            &self.store.workspace_state().appearance,
+            self.system_is_dark,
+            cx,
+        );
+        self.save_workspace_state_now(cx);
+        cx.notify();
+    }
+
+    /// Выбирает тему в соответствующем слоте (`Light` или `Dark`) и при необходимости
+    /// переключает активный режим на эту полярность, чтобы пользователь сразу увидел выбор.
+    pub(super) fn select_theme(
+        &mut self,
+        theme_id: &str,
+        is_dark: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.system_is_dark = matches!(
+            window.appearance(),
+            gpui_kit::WindowAppearance::Dark | gpui_kit::WindowAppearance::VibrantDark
+        );
+        let appearance = &mut self.store.workspace_state_mut().appearance;
+        if is_dark {
+            appearance.dark_theme_id = theme_id.to_string();
+            if appearance.mode != AppearanceMode::Dark && appearance.mode != AppearanceMode::System
+            {
+                appearance.mode = AppearanceMode::Dark;
+            }
+        } else {
+            appearance.light_theme_id = theme_id.to_string();
+            if appearance.mode != AppearanceMode::Light && appearance.mode != AppearanceMode::System
+            {
+                appearance.mode = AppearanceMode::Light;
+            }
+        }
+        apply_appearance(
+            &self.store.workspace_state().appearance,
+            self.system_is_dark,
+            cx,
+        );
+        self.save_workspace_state_now(cx);
+        cx.notify();
+    }
+
+    /// Переключает плотность интерфейса (`Compact` / `Comfortable` / `Spacious`).
+    pub(super) fn set_interface_density(
+        &mut self,
+        density: InterfaceDensity,
+        cx: &mut Context<Self>,
+    ) {
+        self.store.workspace_state_mut().appearance.density = density;
+        apply_appearance(
+            &self.store.workspace_state().appearance,
+            self.system_is_dark,
+            cx,
+        );
+        self.save_workspace_state_now(cx);
+        cx.notify();
+    }
+
+    /// Изменяет размер шрифта редактора на `delta` (в диапазоне `11..=22 px`).
+    pub(super) fn adjust_editor_font_size(&mut self, delta: f32, cx: &mut Context<Self>) {
+        let next = self.store.workspace_state().appearance.editor_font_size + delta;
+        self.set_editor_font_size(next, cx);
+    }
+
+    /// Устанавливает независимый размер шрифта редактора (`11..=22 px`).
+    pub(super) fn set_editor_font_size(&mut self, size: f32, cx: &mut Context<Self>) {
+        self.store.workspace_state_mut().appearance.editor_font_size = clamp_editor_font_size(size);
+        apply_appearance(
+            &self.store.workspace_state().appearance,
+            self.system_is_dark,
+            cx,
+        );
+        self.save_workspace_state_now(cx);
+        cx.notify();
+    }
+
+    /// Сбрасывает только настройки внешнего вида (темы, плотность, шрифт редактора).
+    pub(super) fn reset_appearance_settings(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.system_is_dark = matches!(
+            window.appearance(),
+            gpui_kit::WindowAppearance::Dark | gpui_kit::WindowAppearance::VibrantDark
+        );
+        self.store.workspace_state_mut().appearance = AppearanceSettings::default();
+        apply_appearance(
+            &self.store.workspace_state().appearance,
+            self.system_is_dark,
+            cx,
+        );
+        self.save_workspace_state_now(cx);
+        self.show_toast(
+            ToastKind::Info,
+            "Appearance settings reset to defaults (Graphite Dark, Comfortable, 14 px).",
+            cx,
+        );
+        cx.notify();
+    }
+
+    // -------------------------------------------------------------------------
     // Рендеринг
     // -------------------------------------------------------------------------
 
     fn render_top_bar(
         &self,
         colors: &SurfaceColors,
+        dm: &DensityMetrics,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let active_meta = self
@@ -3381,25 +3521,25 @@ impl CurlForgeApp {
         let response_layout = ws.response_layout;
 
         div()
-            .h(px(Metrics::TOP_BAR_H))
+            .h(px(dm.top_bar_h))
             .flex_none()
             .w_full()
             .bg(colors.sidebar_bg)
             .border_b_1()
             .border_color(colors.separator)
-            .px(px(Metrics::SPACE_3))
+            .px(px(dm.pad_md))
             .flex()
             .items_center()
             .justify_between()
-            .gap(px(Metrics::SPACE_3))
+            .gap(px(dm.gap_md))
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(Metrics::SPACE_2))
+                    .gap(px(dm.gap_md))
                     .min_w_0()
                     .child(
-                        icon_button(
+                        icon_button_d(
                             "toggle-left-panel",
                             if left_open {
                                 IconName::PanelLeftClose
@@ -3407,6 +3547,7 @@ impl CurlForgeApp {
                                 IconName::PanelLeft
                             },
                             "Toggle Requests panel (Ctrl+B)",
+                            dm,
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.toggle_left_panel(cx);
@@ -3428,7 +3569,7 @@ impl CurlForgeApp {
                             )
                             .child(
                                 div()
-                                    .text_size(px(Metrics::FONT_SECONDARY))
+                                    .text_size(px(dm.font_secondary))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(colors.accent_text)
                                     .child("CurlForge"),
@@ -3438,23 +3579,24 @@ impl CurlForgeApp {
                         let rename_name = active_name.clone();
                         el.child(
                             div()
-                                .text_size(px(Metrics::FONT_BODY))
+                                .text_size(px(dm.font_body))
                                 .text_color(colors.text_muted)
                                 .child("/"),
                         )
                         .child(
                             div()
-                                .text_size(px(Metrics::FONT_BODY))
+                                .text_size(px(dm.font_body))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(colors.text_primary)
                                 .truncate()
                                 .child(active_name),
                         )
                         .child(
-                            icon_button(
+                            icon_button_d(
                                 "rename-request",
                                 LucideIcon::Pencil,
                                 "Rename request (F2)",
+                                dm,
                             )
                             .on_click(cx.listener(
                                 move |this, _, window, cx| {
@@ -3473,24 +3615,24 @@ impl CurlForgeApp {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(Metrics::SPACE_2))
+                    .gap(px(dm.gap_md))
                     .flex_none()
                     // Кнопка быстрого поиска запросов (`Ctrl+P`).
                     .child(
                         div()
                             .id("top-quick-search-btn")
-                            .h(px(Metrics::CONTROL_H))
+                            .h(px(dm.btn_h))
                             .min_w(px(190.0))
                             .px(px(10.0))
                             .rounded(px(Metrics::RADIUS_MD))
-                            .bg(colors.editor_bg)
+                            .bg(colors.input_bg)
                             .border_1()
                             .border_color(colors.border)
                             .cursor_pointer()
                             .flex()
                             .items_center()
                             .justify_between()
-                            .gap(px(Metrics::SPACE_2))
+                            .gap(px(dm.gap_md))
                             .hover(|s| s.bg(colors.hover_row).border_color(colors.focus_ring))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.open_quick_search(window, cx);
@@ -3507,7 +3649,7 @@ impl CurlForgeApp {
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(Metrics::FONT_SECONDARY))
+                                            .text_size(px(dm.font_secondary))
                                             .text_color(colors.text_muted)
                                             .child("Find request…"),
                                     ),
@@ -3515,10 +3657,11 @@ impl CurlForgeApp {
                             .child(Kbd::label("Ctrl+P")),
                     )
                     .child(
-                        icon_button(
+                        icon_button_d(
                             "top-command-palette-btn",
                             LucideIcon::Command,
                             "Command palette (Ctrl+Shift+P)",
+                            dm,
                         )
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.open_command_palette(window, cx);
@@ -3526,7 +3669,7 @@ impl CurlForgeApp {
                     )
                     .child(div().w(px(1.0)).h(px(20.0)).bg(colors.separator))
                     .child(
-                        icon_button(
+                        icon_button_d(
                             "toggle-layout",
                             match response_layout {
                                 ResponseLayoutMode::Bottom => LucideIcon::Columns2,
@@ -3540,13 +3683,14 @@ impl CurlForgeApp {
                                     "Switch to vertical layout (Editor above Response)"
                                 }
                             },
+                            dm,
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.toggle_response_layout(cx);
                         })),
                     )
                     .child(
-                        icon_button(
+                        icon_button_d(
                             "toggle-right-panel",
                             if right_open {
                                 IconName::PanelRightClose
@@ -3554,19 +3698,21 @@ impl CurlForgeApp {
                                 IconName::PanelRight
                             },
                             "Toggle Variables panel (Ctrl+Shift+B)",
+                            dm,
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.toggle_right_panel(cx);
                         })),
                     )
                     .child(
-                        icon_button(
+                        icon_button_d(
                             "toggle-history-settings",
                             LucideIcon::Settings2,
                             "Settings (Ctrl+,)",
+                            dm,
                         )
                         .on_click(cx.listener(|this, _, window, cx| {
-                            this.open_settings_modal(SettingsTab::HistoryStorage, window, cx);
+                            this.open_settings_modal(SettingsTab::Appearance, window, cx);
                         })),
                     ),
             )
@@ -3587,7 +3733,8 @@ impl CurlForgeApp {
             .p(px(Metrics::SPACE_6))
             .child(
                 div()
-                    .w(px(460.0))
+                    .w(px(520.0))
+                    .max_w_full()
                     .p(px(Metrics::SPACE_6))
                     .rounded(px(Metrics::RADIUS_DIALOG))
                     .bg(colors.sidebar_bg)
@@ -3600,7 +3747,7 @@ impl CurlForgeApp {
                     .child(empty_state(
                         LucideIcon::Send,
                         "No request selected",
-                        "Create a request to paste a cURL command, define variables, manage profiles, and inspect execution history locally.",
+                        "Create a request to edit cURL templates, manage variable profiles, and inspect local history.",
                         colors,
                     ))
                     .when_some(self.storage_init_error.clone(), |el, err| {
@@ -3670,6 +3817,7 @@ impl CurlForgeApp {
     fn render_editor_pane(
         &self,
         colors: &SurfaceColors,
+        dm: &DensityMetrics,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let Some(active) = self.store.active_request() else {
@@ -3709,16 +3857,16 @@ impl CurlForgeApp {
             .flex_col()
             .child(
                 div()
-                    .h(px(Metrics::EDITOR_HEADER_H))
+                    .h(px(dm.editor_header_h))
                     .flex_none()
-                    .px(px(Metrics::SPACE_3))
+                    .px(px(dm.pad_md))
                     .bg(colors.panel_header_bg)
                     .border_b_1()
                     .border_color(colors.separator)
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap(px(Metrics::SPACE_2))
+                    .gap(px(dm.gap_md))
                     .child(
                         div()
                             .flex()
@@ -3730,46 +3878,60 @@ impl CurlForgeApp {
                             .border_color(colors.separator)
                             .gap(px(2.0))
                             .child(
-                                segmented_tab("mode-template", "Template", is_template, colors)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.view_mode = WorkspaceViewMode::Template;
-                                        this.template_editor
-                                            .update(cx, |s, cx| s.focus(window, cx));
-                                        cx.notify();
-                                    })),
+                                segmented_tab_d(
+                                    "mode-template",
+                                    "Template",
+                                    is_template,
+                                    colors,
+                                    dm,
+                                )
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.view_mode = WorkspaceViewMode::Template;
+                                    this.template_editor
+                                        .update(cx, |s, cx| s.focus(window, cx));
+                                    cx.notify();
+                                })),
                             )
                             .child(
-                                segmented_tab("mode-resolved", "Resolved", !is_template, colors)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.view_mode = WorkspaceViewMode::Resolved;
-                                        this.refresh_resolved_editor(window, cx);
-                                        cx.notify();
-                                    })),
+                                segmented_tab_d(
+                                    "mode-resolved",
+                                    "Resolved",
+                                    !is_template,
+                                    colors,
+                                    dm,
+                                )
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.view_mode = WorkspaceViewMode::Resolved;
+                                    this.refresh_resolved_editor(window, cx);
+                                    cx.notify();
+                                })),
                             ),
                     )
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(Metrics::SPACE_1))
+                            .gap(px(dm.gap_sm))
                             .when(is_template, |el| {
                                 el.child(
-                                    toolbar_button(
+                                    toolbar_button_d(
                                         "create-var-toolbar",
                                         LucideIcon::Braces,
                                         "Variable",
                                         "Create variable from selection (Ctrl+Shift+E)",
+                                        dm,
                                     )
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.open_create_variable_from_selection(window, cx);
                                     })),
                                 )
                                 .child(
-                                    toolbar_button(
+                                    toolbar_button_d(
                                         "format-curl-btn",
                                         LucideIcon::WandSparkles,
                                         "Format",
                                         "Format cURL command (Ctrl+Shift+F)",
+                                        dm,
                                     )
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.format_active_template(window, cx);
@@ -3783,7 +3945,7 @@ impl CurlForgeApp {
                                         .mx(px(2.0)),
                                 )
                                 .child(
-                                    icon_button("undo-btn", IconName::Undo2, "Undo (Ctrl+Z)")
+                                    icon_button_d("undo-btn", IconName::Undo2, "Undo (Ctrl+Z)", dm)
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             let handle = this.template_editor.focus_handle(cx);
                                             handle.focus(window, cx);
@@ -3791,10 +3953,11 @@ impl CurlForgeApp {
                                         })),
                                 )
                                 .child(
-                                    icon_button(
+                                    icon_button_d(
                                         "redo-btn",
                                         IconName::Redo2,
                                         "Redo (Ctrl+Shift+Z / Ctrl+Y)",
+                                        dm,
                                     )
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         let handle = this.template_editor.focus_handle(cx);
@@ -3804,15 +3967,20 @@ impl CurlForgeApp {
                                 )
                             })
                             .child(
-                                icon_button("find-btn", IconName::Search, "Find in editor (Ctrl+F)")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.focus_find_in_active_editor(window, cx);
-                                    })),
+                                icon_button_d(
+                                    "find-btn",
+                                    IconName::Search,
+                                    "Find in editor (Ctrl+F)",
+                                    dm,
+                                )
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.focus_find_in_active_editor(window, cx);
+                                })),
                             )
                             .child(
                                 Button::new("copy-btn")
                                     .secondary()
-                                    .h(px(Metrics::CONTROL_H))
+                                    .h(px(dm.btn_h))
                                     .px(px(10.0))
                                     .disabled(copy_blocked)
                                     .icon(if self.copied_recently {
@@ -3844,32 +4012,34 @@ impl CurlForgeApp {
                                         .py(px(3.0))
                                         .rounded(px(Metrics::RADIUS_SM))
                                         .bg(colors.accent_soft)
-                                        .text_size(px(Metrics::FONT_CAPTION))
+                                        .text_size(px(dm.font_caption))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(colors.accent_text)
                                         .child(format_duration_display(elapsed)),
                                 )
                             })
                             .child(if is_running {
-                                danger_action_button(
-                                    "cancel-request",
-                                    LucideIcon::Square,
-                                    "Cancel",
-                                    "Cancel active request",
-                                )
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.cancel_active_request(cx);
-                                }))
+                                Button::new("cancel-request")
+                                    .danger()
+                                    .h(px(dm.primary_btn_h))
+                                    .px(px(14.0))
+                                    .icon(LucideIcon::Square)
+                                    .label("Cancel")
+                                    .tooltip("Cancel active request")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.cancel_active_request(cx);
+                                    }))
                             } else {
-                                primary_action_button(
-                                    "send-request",
-                                    LucideIcon::Send,
-                                    "Send",
-                                    "Send HTTP request via system curl (Ctrl+Enter)",
-                                )
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.send_active_request(window, cx);
-                                }))
+                                Button::new("send-request")
+                                    .primary()
+                                    .h(px(dm.primary_btn_h))
+                                    .px(px(14.0))
+                                    .icon(LucideIcon::Send)
+                                    .label("Send")
+                                    .tooltip("Send HTTP request via system curl (Ctrl+Enter)")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.send_active_request(window, cx);
+                                    }))
                             }),
                     ),
             )
@@ -3879,29 +4049,30 @@ impl CurlForgeApp {
                         .id("empty-editor-helper")
                         .w_full()
                         .min_w_0()
-                        .px(px(Metrics::SPACE_3))
-                        .py(px(Metrics::SPACE_2))
+                        .px(px(dm.pad_md))
+                        .py(px(dm.pad_sm))
                         .bg(colors.panel_header_bg)
                         .border_b_1()
                         .border_color(colors.separator)
                         .flex()
                         .items_center()
                         .justify_between()
-                        .gap(px(Metrics::SPACE_2))
+                        .gap(px(dm.gap_md))
                         .child(
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .text_size(px(Metrics::FONT_SECONDARY))
+                                .text_size(px(dm.font_secondary))
                                 .text_color(colors.text_secondary)
                                 .child("Paste a cURL command below, or import a request using an external adapter."),
                         )
                         .child(
-                            toolbar_button(
+                            toolbar_button_d(
                                 "empty-editor-import-btn",
                                 LucideIcon::Download,
                                 "Import request",
                                 "Convert an external config into a cURL request using an adapter",
+                                dm,
                             )
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.open_import_modal(None, None, window, cx);
@@ -4031,8 +4202,10 @@ impl CurlForgeApp {
     fn render_status_bar(
         &self,
         colors: &SurfaceColors,
+        dm: &DensityMetrics,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
+        let has_request = self.store.active_request().is_some();
         let mode_label = match self.view_mode {
             WorkspaceViewMode::Template => "Template",
             WorkspaceViewMode::Resolved => "Resolved",
@@ -4061,30 +4234,32 @@ impl CurlForgeApp {
         };
 
         div()
-            .h(px(Metrics::STATUS_BAR_H))
+            .h(px(dm.status_bar_h))
             .flex_none()
             .w_full()
-            .px(px(Metrics::SPACE_3))
+            .px(px(dm.pad_md))
             .bg(colors.sidebar_bg)
             .border_t_1()
             .border_color(colors.separator)
             .flex()
             .items_center()
             .justify_between()
-            .text_size(px(Metrics::FONT_CAPTION))
+            .text_size(px(dm.font_caption))
             .text_color(colors.text_muted)
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap(px(Metrics::SPACE_3))
-                    .child(mode_label)
-                    .child(format!("Variables: {active_vars}"))
-                    .child(format!(
-                        "Ln {}, Col {}",
-                        cursor.line + 1,
-                        cursor.character + 1
-                    ))
+                    .when(has_request, |el| {
+                        el.child(mode_label)
+                            .child(format!("Variables: {active_vars}"))
+                            .child(format!(
+                                "Ln {}, Col {}",
+                                cursor.line + 1,
+                                cursor.character + 1
+                            ))
+                    })
                     .child(
                         div()
                             .flex()
@@ -4154,166 +4329,132 @@ impl CurlForgeApp {
                 };
                 let selected_var_type = *var_type;
                 let has_selection = selection_range.is_some();
+                let vw = f32::from(window.viewport_size().width);
 
-                // Focus trap для модального окна создания переменной.
-                gpui_kit::component::FocusTrapElement::focus_trap(
+                modal_shell(
+                    "create-var-dialog",
+                    &self.modal_focus_handle,
+                    DialogSize::Small.width_for(vw),
+                    if has_selection {
+                        "Create variable"
+                    } else {
+                        "Define variable"
+                    },
+                    Some(LucideIcon::Braces),
+                    colors.accent_text,
+                    colors,
+                    cx.listener(|this, _, window, cx| {
+                        this.close_modal(window, cx);
+                    }),
                     div()
-                    .w(px(440.0))
-                    .p(px(Metrics::SPACE_4))
-                    .rounded(px(Metrics::RADIUS_DIALOG))
-                    .bg(colors.elevated_bg)
-                    .border_1()
-                    .border_color(colors.border)
-                    .shadow_lg()
-                    .flex()
-                    .flex_col()
-                    .gap(px(Metrics::SPACE_3))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
+                        .flex()
+                        .flex_col()
+                        .gap(px(Metrics::SPACE_3))
+                        .when(has_selection, |el| {
+                            el.child(
                                 div()
+                                    .px(px(Metrics::SPACE_3))
+                                    .py(px(Metrics::SPACE_2))
+                                    .rounded(px(Metrics::RADIUS_MD))
+                                    .bg(colors.input_bg)
+                                    .border_1()
+                                    .border_color(colors.separator)
                                     .flex()
-                                    .items_center()
-                                    .gap(px(Metrics::SPACE_2))
+                                    .flex_col()
+                                    .gap(px(2.0))
                                     .child(
-                                        Icon::new(LucideIcon::Braces)
-                                            .size(px(Metrics::ICON_MD))
-                                            .text_color(colors.accent_text),
+                                        div()
+                                            .text_size(px(Metrics::FONT_CAPTION))
+                                            .text_color(colors.text_muted)
+                                            .child("Selected value"),
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(15.0))
-                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_size(px(Metrics::FONT_SECONDARY))
                                             .text_color(colors.text_primary)
-                                            .child(if has_selection {
-                                                "Create variable"
-                                            } else {
-                                                "Define variable"
-                                            }),
+                                            .child(preview),
                                     ),
                             )
-                            .child(
-                                icon_button("modal-close", IconName::Close, "Close (Esc)").on_click(
-                                    cx.listener(|this, _, window, cx| {
-                                        this.close_modal(window, cx);
-                                    }),
-                                ),
-                            ),
-                    )
-                    .when(has_selection, |el| {
-                        el.child(
+                        })
+                        .child(Input::new(name_input))
+                        .child(
                             div()
-                                .px(px(Metrics::SPACE_3))
-                                .py(px(Metrics::SPACE_2))
-                                .rounded(px(Metrics::RADIUS_MD))
-                                .bg(colors.editor_bg)
-                                .border_1()
-                                .border_color(colors.separator)
                                 .flex()
-                                .flex_col()
-                                .gap(px(2.0))
-                                .child(
-                                    div()
-                                        .text_size(px(Metrics::FONT_CAPTION))
-                                        .text_color(colors.text_muted)
-                                        .child("Selected value"),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(Metrics::FONT_SECONDARY))
-                                        .text_color(colors.text_primary)
-                                        .child(preview),
-                                ),
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(6.0))
+                                .children(VariableType::ALL.into_iter().enumerate().map(|(idx, vt)| {
+                                    let active = vt == selected_var_type;
+                                    Button::new(("type-pill", idx))
+                                        .h(px(Metrics::CONTROL_H))
+                                        .when(active, |b| b.primary())
+                                        .when(!active, |b| b.secondary())
+                                        .icon(icon_for_type(vt))
+                                        .label(vt.label())
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if let Some(ActiveModal::CreateVariable {
+                                                var_type, ..
+                                            }) = &mut this.modal
+                                            {
+                                                *var_type = vt;
+                                                cx.notify();
+                                            }
+                                        }))
+                                })),
                         )
-                    })
-                    .child(Input::new(name_input))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .children(VariableType::ALL.into_iter().enumerate().map(|(idx, vt)| {
-                                let active = vt == selected_var_type;
-                                Button::new(("type-pill", idx))
-                                    .h(px(Metrics::CONTROL_H))
-                                    .when(active, |b| b.primary())
-                                    .when(!active, |b| b.secondary())
-                                    .icon(icon_for_type(vt))
-                                    .label(vt.label())
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if let Some(ActiveModal::CreateVariable {
-                                            var_type, ..
-                                        }) = &mut this.modal
-                                        {
-                                            *var_type = vt;
-                                            cx.notify();
-                                        }
-                                    }))
-                            })),
-                    )
-                    .when_some(existing_type, |el, existing| {
-                        el.child(
-                            div()
-                                .text_size(px(Metrics::FONT_CAPTION))
-                                .text_color(colors.warning)
-                                .child(format!(
-                                    "Variable '{current_name}' already exists ({existing}). Reuse it instead."
-                                )),
+                        .when_some(existing_type, |el, existing| {
+                            el.child(
+                                div()
+                                    .text_size(px(Metrics::FONT_CAPTION))
+                                    .text_color(colors.warning)
+                                    .child(format!(
+                                        "Variable '{current_name}' already exists ({existing}). Reuse it instead."
+                                    )),
+                            )
+                        })
+                        .when_some(error.clone(), |el, msg| {
+                            el.child(
+                                div()
+                                    .text_size(px(Metrics::FONT_CAPTION))
+                                    .text_color(colors.danger)
+                                    .child(msg),
+                            )
+                        }),
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(Metrics::SPACE_2))
+                        .child(
+                            Button::new("create-var-cancel")
+                                .ghost()
+                                .h(px(Metrics::PRIMARY_BTN_H))
+                                .label("Cancel")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.close_modal(window, cx);
+                                })),
                         )
-                    })
-                    .when_some(error.clone(), |el, msg| {
-                        el.child(
-                            div()
-                                .text_size(px(Metrics::FONT_CAPTION))
-                                .text_color(colors.danger)
-                                .child(msg),
-                        )
-                    })
-                    .child(
-                        div()
-                            .pt(px(Metrics::SPACE_1))
-                            .flex()
-                            .items_center()
-                            .justify_end()
-                            .gap(px(Metrics::SPACE_2))
-                            .child(
-                                Button::new("create-var-cancel")
-                                    .ghost()
+                        .when(can_reuse, |el| {
+                            el.child(
+                                Button::new("create-var-reuse")
+                                    .secondary()
                                     .h(px(Metrics::PRIMARY_BTN_H))
-                                    .label("Cancel")
+                                    .label(format!("Use existing '{current_name}'"))
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        this.close_modal(window, cx);
+                                        this.submit_reuse_existing(window, cx);
                                     })),
                             )
-                            .when(can_reuse, |el| {
-                                el.child(
-                                    Button::new("create-var-reuse")
-                                        .secondary()
-                                        .h(px(Metrics::PRIMARY_BTN_H))
-                                        .label(format!("Use existing '{current_name}'"))
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.submit_reuse_existing(window, cx);
-                                        })),
-                                )
-                            })
-                            .child(
-                                Button::new("create-var-submit")
-                                    .primary()
-                                    .h(px(Metrics::PRIMARY_BTN_H))
-                                    .disabled(existing_type.is_some())
-                                    .label(if has_selection { "Create" } else { "Define" })
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.submit_create_variable(window, cx);
-                                    })),
-                            ),
-                    ),
-                    "create-var-dialog",
-                    &self.modal_focus_handle,
+                        })
+                        .child(
+                            Button::new("create-var-submit")
+                                .primary()
+                                .h(px(Metrics::PRIMARY_BTN_H))
+                                .disabled(existing_type.is_some())
+                                .label(if has_selection { "Create" } else { "Define" })
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.submit_create_variable(window, cx);
+                                })),
+                        ),
                 )
-                    .into_any_element()
             }
             ActiveModal::RenameVariable {
                 old_name,
@@ -4542,10 +4683,15 @@ impl CurlForgeApp {
                 saving,
             } => {
                 let ws = self.store.workspace_state();
+                let vp = window.viewport_size();
                 render_settings_modal(
                     colors,
                     &self.modal_focus_handle,
+                    f32::from(vp.width),
+                    f32::from(vp.height),
                     *tab,
+                    &ws.appearance,
+                    self.system_is_dark,
                     ws.response_layout,
                     ws.left_panel_open,
                     ws.right_panel_open,
@@ -4628,6 +4774,7 @@ impl CurlForgeApp {
             ActiveModal::Adapters(state) => super::adapters_view::render_adapters_modal(
                 state,
                 &self.modal_focus_handle,
+                f32::from(window.viewport_size().width),
                 colors,
                 cx,
             ),
@@ -4635,6 +4782,7 @@ impl CurlForgeApp {
                 super::adapters_view::render_install_adapter_modal(
                     state,
                     &self.modal_focus_handle,
+                    f32::from(window.viewport_size().width),
                     colors,
                     cx,
                 )
@@ -4659,14 +4807,17 @@ impl CurlForgeApp {
             ),
         };
 
-        let is_large_workspace = matches!(self.modal, Some(ActiveModal::ImportRequest(_)));
+        let is_large_workspace = matches!(
+            self.modal,
+            Some(ActiveModal::ImportRequest(_) | ActiveModal::HistorySettings { .. })
+        );
 
         Some(
             div()
                 .id("modal-backdrop")
                 .absolute()
                 .inset_0()
-                .bg(gpui_kit::hsla(0.0, 0.0, 0.0, 0.58))
+                .bg(colors.backdrop)
                 .flex()
                 .justify_center()
                 .when(is_large_workspace, |el| {
@@ -4800,7 +4951,7 @@ impl CurlForgeApp {
                 .id("overlay-backdrop")
                 .absolute()
                 .inset_0()
-                .bg(gpui_kit::hsla(0.0, 0.0, 0.0, 0.45))
+                .bg(colors.backdrop)
                 .flex()
                 .items_start()
                 .justify_center()
@@ -4908,9 +5059,12 @@ impl Focusable for CurlForgeApp {
 impl Render for CurlForgeApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_active_response_editors(window, cx);
-        let colors = SurfaceColors::dark();
-        let top_bar = self.render_top_bar(&colors, cx);
         let ws = self.store.workspace_state().clone();
+        let active_theme = resolve_active_theme(&ws.appearance, self.system_is_dark);
+        let colors = active_theme.colors;
+        let dm = DensityMetrics::for_density(ws.appearance.density);
+        let editor_font_size = ws.appearance.editor_font_size;
+        let top_bar = self.render_top_bar(&colors, &dm, cx);
 
         let sidebar_rows = self.store.visible_tree_rows(&self.search_query);
         let storage_label: SharedString = if self.storage.is_some() {
@@ -4921,6 +5075,7 @@ impl Render for CurlForgeApp {
         let sidebar = render_sidebar(
             SidebarRenderInput {
                 colors: &colors,
+                density: &dm,
                 rows: sidebar_rows,
                 collections: self.store.collections().to_vec(),
                 active_request_id: self.store.active_request_id().cloned(),
@@ -4936,6 +5091,7 @@ impl Render for CurlForgeApp {
         let variables_panel = render_variables_panel(
             VariablesPanelInput {
                 colors: &colors,
+                density: &dm,
                 active_request: self.store.active_request(),
                 var_inputs: &self.var_inputs,
                 secret_status: &self.secret_status,
@@ -4943,10 +5099,11 @@ impl Render for CurlForgeApp {
             cx,
         );
 
-        let editor_section = self.render_editor_pane(&colors, cx);
+        let editor_section = self.render_editor_pane(&colors, &dm, cx);
         let response_section = if let Some(active_id) = self.store.active_request_id().cloned() {
             if self.history_ui.pane_mode == ResponsePaneMode::History {
-                render_history_panel(&colors, &self.history_ui, cx).into_any_element()
+                render_history_panel(&colors, &dm, editor_font_size, &self.history_ui, cx)
+                    .into_any_element()
             } else {
                 let is_running_this = self
                     .active_execution
@@ -4966,6 +5123,7 @@ impl Render for CurlForgeApp {
                 render_response_panel(
                     ResponseRenderInput {
                         colors: &colors,
+                        density: &dm,
                         active_request_id: active_id.clone(),
                         is_running_this_request: is_running_this,
                         running_elapsed,
@@ -4985,8 +5143,8 @@ impl Render for CurlForgeApp {
         if ws.left_panel_open {
             main_split = main_split.child(
                 resizable_panel()
-                    .size(px(ws.left_panel_width.clamp(160.0, 460.0)))
-                    .size_range(px(160.0)..px(460.0))
+                    .size(px(ws.left_panel_width.clamp(180.0, 460.0)))
+                    .size_range(px(180.0)..px(460.0))
                     .child(sidebar),
             );
         }
@@ -5004,8 +5162,8 @@ impl Render for CurlForgeApp {
                         )
                         .child(
                             resizable_panel()
-                                .size(px(200.0))
-                                .size_range(px(90.0)..px(600.0))
+                                .size(px(260.0))
+                                .size_range(px(140.0)..px(800.0))
                                 .child(response_section),
                         )
                         .into_any_element()
@@ -5021,8 +5179,8 @@ impl Render for CurlForgeApp {
                 if ws.right_panel_open {
                     main_split = main_split.child(
                         resizable_panel()
-                            .size(px(ws.right_panel_width.clamp(220.0, 520.0)))
-                            .size_range(px(220.0)..px(520.0))
+                            .size(px(ws.right_panel_width.clamp(240.0, 520.0)))
+                            .size_range(px(240.0)..px(520.0))
                             .child(variables_panel),
                     );
                 }
@@ -5033,14 +5191,14 @@ impl Render for CurlForgeApp {
                     v_resizable("workspace-left-editor-vars")
                         .child(
                             resizable_panel()
-                                .size(px(360.0))
-                                .size_range(px(160.0)..px(1200.0))
+                                .size(px(380.0))
+                                .size_range(px(180.0)..px(1200.0))
                                 .child(editor_section),
                         )
                         .child(
                             resizable_panel()
                                 .size(px(240.0))
-                                .size_range(px(120.0)..px(700.0))
+                                .size_range(px(140.0)..px(700.0))
                                 .child(variables_panel),
                         )
                         .into_any_element()
@@ -5052,14 +5210,14 @@ impl Render for CurlForgeApp {
                         .with_state(&self.h_split_state)
                         .child(
                             resizable_panel()
-                                .size(px(ws.h_split_size.clamp(260.0, 1400.0)))
-                                .size_range(px(260.0)..px(1400.0))
+                                .size(px(ws.h_split_size.clamp(280.0, 1400.0)))
+                                .size_range(px(280.0)..px(1400.0))
                                 .child(left_work),
                         )
                         .child(
                             resizable_panel()
-                                .size(px(380.0))
-                                .size_range(px(180.0)..px(1200.0))
+                                .size(px(420.0))
+                                .size_range(px(240.0)..px(1400.0))
                                 .child(response_section),
                         )
                         .into_any_element()
@@ -5087,7 +5245,7 @@ impl Render for CurlForgeApp {
                 }),
             )
         });
-        let status_bar = self.render_status_bar(&colors, cx);
+        let status_bar = self.render_status_bar(&colors, &dm, cx);
 
         div()
             .id("curlforge-root")
@@ -6705,5 +6863,154 @@ curl -G 'https://api.example.com/stats' \\
         });
 
         let _ = std::fs::remove_dir_all(&temp_xdg);
+    }
+
+    #[gpui_kit::test]
+    fn live_theme_density_and_font_switching_preserves_state_and_persists(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let tmp =
+            std::env::temp_dir().join(format!("curlforge_stage6_ui_{}", uuid::Uuid::new_v4()));
+        let db_path = tmp.join("curlforge.sqlite3");
+        let secrets = std::sync::Arc::new(crate::model::MockSecretBackend::available());
+
+        // 1. Simulate an existing Stage 4/5 v2 SQLite DB upgraded to v3:
+        //    appearance settings must default to Graphite Dark / Comfortable / 14 px.
+        let s1 = SqliteStorage::open_at(&db_path, secrets.clone()).unwrap();
+        let (app1, cx1) = cx.add_window_view(|w, c| CurlForgeApp::new_for_test_storage(s1, w, c));
+
+        let (req_id, curl_cmd, sel_before) = app1.update_in(cx1, |this, window, cx| {
+            let ap = &this.store.workspace_state().appearance;
+            assert_eq!(ap.mode, AppearanceMode::Dark);
+            assert_eq!(ap.dark_theme_id, crate::model::DEFAULT_DARK_THEME_ID);
+            assert_eq!(ap.light_theme_id, crate::model::DEFAULT_LIGHT_THEME_ID);
+            assert_eq!(ap.density, InterfaceDensity::Comfortable);
+            assert_eq!(ap.editor_font_size, 14.0);
+
+            // Create request with unsaved edits, selection, profile, response, and open modal.
+            this.create_new_request_in(None, window, cx);
+            let req_id = this.store.active_request_id().unwrap().clone();
+            let curl_cmd = "curl 'https://api.example.com/v1/items?limit={{limit}}'";
+            this.template_editor.update(cx, |ed, cx| {
+                ed.replace_all(curl_cmd, window, cx);
+                ed.select_all(window, cx);
+            });
+            this.store
+                .active_request_mut()
+                .unwrap()
+                .sync_template(curl_cmd.to_string());
+            this.store
+                .active_request_mut()
+                .unwrap()
+                .define_variable("limit", VariableType::Number, "25")
+                .unwrap();
+            let _ = this.record_active_dirty();
+            let resp = crate::model::HttpResponse {
+                status_code: 200,
+                status_text: Some("OK".to_string()),
+                elapsed: Duration::from_millis(9),
+                body: br#"{"items":[1,2,3]}"#.to_vec(),
+                body_size: 17,
+                content_type: Some("application/json".to_string()),
+                final_url: "https://api.example.com/v1/items?limit=25".to_string(),
+                headers: Vec::new(),
+                curl_exit_code: 0,
+                num_redirects: 0,
+                format: crate::model::BodyFormat::Json,
+                diagnostics: Vec::new(),
+            };
+            this.finish_execution(req_id.clone(), Ok(resp), window, cx);
+            this.open_settings_modal(SettingsTab::Appearance, window, cx);
+            let sel_before = this.template_editor.read(cx).selected_range();
+            (req_id, curl_cmd, sel_before)
+        });
+        cx1.run_until_parked();
+
+        app1.update_in(cx1, |this, window, cx| {
+            assert!(matches!(
+                this.modal,
+                Some(ActiveModal::HistorySettings {
+                    tab: SettingsTab::Appearance,
+                    ..
+                })
+            ));
+
+            // Switch across dark, light, density, and editor font size while Settings modal is open.
+            this.select_theme("catppuccin-latte", false, window, cx);
+            this.set_interface_density(InterfaceDensity::Compact, cx);
+            this.set_editor_font_size(18.0, cx);
+            this.set_editor_font_size(99.0, cx); // clamped to 22
+            assert_eq!(
+                this.store.workspace_state().appearance.editor_font_size,
+                22.0
+            );
+            this.set_editor_font_size(3.0, cx); // clamped to 11
+            assert_eq!(
+                this.store.workspace_state().appearance.editor_font_size,
+                11.0
+            );
+            this.set_editor_font_size(16.0, cx);
+            assert_eq!(
+                this.store.workspace_state().appearance.density,
+                InterfaceDensity::Compact
+            );
+            assert_eq!(
+                this.store.workspace_state().appearance.mode,
+                AppearanceMode::Light
+            );
+            assert_eq!(
+                this.store.workspace_state().appearance.light_theme_id,
+                "catppuccin-latte"
+            );
+
+            // All editor state, selection, unsaved edits, response, and modal remain intact!
+            assert_eq!(this.template_editor.read(cx).value().as_ref(), curl_cmd);
+            assert_eq!(this.template_editor.read(cx).selected_range(), sel_before);
+            assert!(this.pending_saves.contains_key(&req_id));
+            assert!(
+                this.response_slots
+                    .get(&req_id)
+                    .and_then(|s| s.response.as_ref())
+                    .is_some()
+            );
+            assert!(matches!(
+                this.modal,
+                Some(ActiveModal::HistorySettings {
+                    tab: SettingsTab::Appearance,
+                    ..
+                })
+            ));
+
+            // Select dark theme + System mode and verify active theme resolution.
+            this.select_theme("tokyo-night", true, window, cx);
+            this.set_appearance_mode(AppearanceMode::System, window, cx);
+            assert_eq!(
+                gpui_kit::component::theme::Theme::global(cx).mono_font_size,
+                px(16.0)
+            );
+            this.best_effort_flush_on_quit(cx);
+        });
+        cx1.run_until_parked();
+        drop(app1);
+
+        // 2. Restart from SQLite: appearance settings must be restored cleanly.
+        let s2 = SqliteStorage::open_at(&db_path, secrets).unwrap();
+        let (app2, cx2) = cx.add_window_view(|w, c| CurlForgeApp::new_for_test_storage(s2, w, c));
+        app2.update_in(cx2, |this, window, cx| {
+            let ap = &this.store.workspace_state().appearance;
+            assert_eq!(ap.mode, AppearanceMode::System);
+            assert_eq!(ap.light_theme_id, "catppuccin-latte");
+            assert_eq!(ap.dark_theme_id, "tokyo-night");
+            assert_eq!(ap.density, InterfaceDensity::Compact);
+            assert_eq!(ap.editor_font_size, 16.0);
+
+            // Reset Appearance Settings restores defaults without touching requests!
+            let req_count = this.store.requests_meta().len();
+            this.reset_appearance_settings(window, cx);
+            let ap_after = &this.store.workspace_state().appearance;
+            assert_eq!(ap_after, &AppearanceSettings::default());
+            assert_eq!(this.store.requests_meta().len(), req_count);
+        });
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -30,8 +30,8 @@ use crate::model::{
 
 use super::app::{ActiveModal, CurlForgeApp};
 use super::components::{
-    ToastKind, danger_action_button, empty_state, modal_shell, primary_action_button, status_badge,
-    toolbar_button,
+    DialogSize, ToastKind, danger_action_button, empty_state, modal_shell, primary_action_button,
+    status_badge, toolbar_button,
 };
 use super::theme::{Metrics, SurfaceColors};
 
@@ -382,6 +382,7 @@ impl CurlForgeApp {
 pub(super) fn render_adapters_modal(
     state: &AdaptersModalState,
     focus_handle: &FocusHandle,
+    viewport_w: f32,
     colors: &SurfaceColors,
     cx: &mut Context<CurlForgeApp>,
 ) -> AnyElement {
@@ -453,7 +454,7 @@ pub(super) fn render_adapters_modal(
                     .rounded(px(Metrics::RADIUS_MD))
                     .bg(colors.danger_bg)
                     .border_1()
-                    .border_color(colors.danger)
+                    .border_color(colors.danger_border)
                     .text_size(px(Metrics::FONT_SECONDARY))
                     .text_color(colors.danger)
                     .child(err.clone()),
@@ -489,7 +490,9 @@ pub(super) fn render_adapters_modal(
         } else {
             let mut list = div()
                 .id("adapters-list-scroll")
-                .max_h(px(380.0))
+                .flex_1()
+                .min_h_0()
+                .max_h(px(460.0))
                 .overflow_y_scroll()
                 .flex()
                 .flex_col()
@@ -645,7 +648,7 @@ pub(super) fn render_adapters_modal(
                                         "adapter-details-{id_str}"
                                     )))
                                     .ghost()
-                                    .h(px(28.0))
+                                    .h(px(Metrics::CONTROL_H))
                                     .px(px(8.0))
                                     .label(if expanded {
                                         "Hide details"
@@ -754,7 +757,9 @@ pub(super) fn render_adapters_modal(
     modal_shell(
         "adapters-modal",
         focus_handle,
-        740.0,
+        DialogSize::Medium
+            .width_for(viewport_w)
+            .max(760.0_f32.min((viewport_w - 32.0).max(320.0))),
         "Adapters",
         Some(LucideIcon::Puzzle),
         colors.accent_text,
@@ -771,6 +776,7 @@ pub(super) fn render_adapters_modal(
 pub(super) fn render_install_adapter_modal(
     state: &InstallAdapterModalState,
     focus_handle: &FocusHandle,
+    viewport_w: f32,
     colors: &SurfaceColors,
     cx: &mut Context<CurlForgeApp>,
 ) -> AnyElement {
@@ -848,7 +854,7 @@ pub(super) fn render_install_adapter_modal(
                     .rounded(px(Metrics::RADIUS_MD))
                     .bg(colors.danger_bg)
                     .border_1()
-                    .border_color(colors.danger)
+                    .border_color(colors.danger_border)
                     .text_size(px(Metrics::FONT_SECONDARY))
                     .text_color(colors.danger)
                     .child(err.clone()),
@@ -946,7 +952,7 @@ pub(super) fn render_install_adapter_modal(
                     .rounded(px(Metrics::RADIUS_MD))
                     .bg(colors.warning_bg)
                     .border_1()
-                    .border_color(colors.warning)
+                    .border_color(colors.warning_border)
                     .flex()
                     .items_start()
                     .gap(px(Metrics::SPACE_2))
@@ -1007,7 +1013,7 @@ pub(super) fn render_install_adapter_modal(
     modal_shell(
         "install-adapter-modal",
         focus_handle,
-        660.0,
+        DialogSize::Medium.width_for(viewport_w),
         "Install adapter",
         Some(LucideIcon::Download),
         colors.accent_text,

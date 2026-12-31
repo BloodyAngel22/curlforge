@@ -46,6 +46,130 @@ impl ResponseLayoutMode {
     }
 }
 
+/// Идентификатор тёмной темы по умолчанию (сохраняет внешний вид существующих установок).
+pub const DEFAULT_DARK_THEME_ID: &str = "graphite-dark";
+/// Идентификатор светлой темы по умолчанию.
+pub const DEFAULT_LIGHT_THEME_ID: &str = "github-light";
+/// Минимальный размер шрифта редактора в логических пикселях.
+pub const MIN_EDITOR_FONT_SIZE: f32 = 11.0;
+/// Максимальный размер шрифта редактора в логических пикселях.
+pub const MAX_EDITOR_FONT_SIZE: f32 = 22.0;
+/// Размер шрифта редактора по умолчанию в логических пикселях.
+pub const DEFAULT_EDITOR_FONT_SIZE: f32 = 14.0;
+
+/// Режим выбора темы оформления приложения.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AppearanceMode {
+    System,
+    Light,
+    #[default]
+    Dark,
+}
+
+impl AppearanceMode {
+    pub const ALL: [Self; 3] = [Self::System, Self::Light, Self::Dark];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::System => "System",
+            Self::Light => "Light",
+            Self::Dark => "Dark",
+        }
+    }
+
+    pub fn as_db_str(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Light => "light",
+            Self::Dark => "dark",
+        }
+    }
+
+    pub fn from_db_str(raw: &str) -> Self {
+        match raw {
+            "system" => Self::System,
+            "light" => Self::Light,
+            _ => Self::Dark,
+        }
+    }
+}
+
+/// Плотность интерфейса CurlForge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum InterfaceDensity {
+    Compact,
+    #[default]
+    Comfortable,
+    Spacious,
+}
+
+impl InterfaceDensity {
+    pub const ALL: [Self; 3] = [Self::Compact, Self::Comfortable, Self::Spacious];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Compact => "Compact",
+            Self::Comfortable => "Comfortable",
+            Self::Spacious => "Spacious",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Compact => "More rows and code visible on screen",
+            Self::Comfortable => "Balanced desktop developer density",
+            Self::Spacious => "Extra breathing room and larger targets",
+        }
+    }
+
+    pub fn as_db_str(self) -> &'static str {
+        match self {
+            Self::Compact => "compact",
+            Self::Comfortable => "comfortable",
+            Self::Spacious => "spacious",
+        }
+    }
+
+    pub fn from_db_str(raw: &str) -> Self {
+        match raw {
+            "compact" => Self::Compact,
+            "spacious" => Self::Spacious,
+            _ => Self::Comfortable,
+        }
+    }
+}
+
+/// Нормализует размер шрифта редактора в допустимый диапазон `11..=22 px`.
+pub fn clamp_editor_font_size(size: f32) -> f32 {
+    if !size.is_finite() {
+        return DEFAULT_EDITOR_FONT_SIZE;
+    }
+    size.clamp(MIN_EDITOR_FONT_SIZE, MAX_EDITOR_FONT_SIZE)
+        .round()
+}
+
+/// Сохраняемые настройки внешнего вида приложения.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AppearanceSettings {
+    pub mode: AppearanceMode,
+    pub light_theme_id: String,
+    pub dark_theme_id: String,
+    pub density: InterfaceDensity,
+    pub editor_font_size: f32,
+}
+
+impl Default for AppearanceSettings {
+    fn default() -> Self {
+        Self {
+            mode: AppearanceMode::Dark,
+            light_theme_id: DEFAULT_LIGHT_THEME_ID.to_string(),
+            dark_theme_id: DEFAULT_DARK_THEME_ID.to_string(),
+            density: InterfaceDensity::Comfortable,
+            editor_font_size: DEFAULT_EDITOR_FONT_SIZE,
+        }
+    }
+}
+
 /// Сохраняемое состояние UI рабочего пространства (без HTTP-ответов).
 #[derive(Debug, Clone, PartialEq)]
 pub struct WorkspaceState {
@@ -57,6 +181,7 @@ pub struct WorkspaceState {
     pub response_layout: ResponseLayoutMode,
     pub editor_split_size: f32,
     pub h_split_size: f32,
+    pub appearance: AppearanceSettings,
 }
 
 impl Default for WorkspaceState {
@@ -65,11 +190,12 @@ impl Default for WorkspaceState {
             active_request_id: None,
             left_panel_open: true,
             right_panel_open: true,
-            left_panel_width: 228.0,
-            right_panel_width: 300.0,
+            left_panel_width: 240.0,
+            right_panel_width: 310.0,
             response_layout: ResponseLayoutMode::Bottom,
             editor_split_size: 440.0,
             h_split_size: 560.0,
+            appearance: AppearanceSettings::default(),
         }
     }
 }

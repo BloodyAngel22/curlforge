@@ -34,8 +34,10 @@ pub use formatters::{
 pub use ids::{CollectionId, ProfileId, RequestId, VariableId};
 pub use prepared_request::{prepare_request, redact_text};
 pub use request::{
-    CollectionMeta, CreateVariableOutcome, HistoryDirection, RequestMeta, RequestTemplate,
-    ResponseLayoutMode, TreeRow, WorkspaceStore, unique_copy_name,
+    AppearanceMode, AppearanceSettings, CollectionMeta, CreateVariableOutcome,
+    DEFAULT_DARK_THEME_ID, DEFAULT_LIGHT_THEME_ID, HistoryDirection, InterfaceDensity,
+    MAX_EDITOR_FONT_SIZE, MIN_EDITOR_FONT_SIZE, RequestMeta, RequestTemplate, ResponseLayoutMode,
+    TreeRow, WorkspaceStore, clamp_editor_font_size, unique_copy_name,
 };
 pub use response::{
     ExecutionError, ExecutionErrorKind, HttpResponse, format_byte_size, format_duration_display,

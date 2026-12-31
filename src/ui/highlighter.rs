@@ -13,7 +13,7 @@ use gpui_kit::{
 
 use crate::model::{TokenKind, tokenize_curl};
 
-use super::theme::SyntaxPalette;
+use super::theme::active_syntax_palette;
 
 /// Создаёт фабрику подсветки для cURL-редактора.
 pub fn curl_highlighter_factory() -> InputHighlighterFactory {
@@ -28,63 +28,60 @@ pub fn curl_highlighter_factory() -> InputHighlighterFactory {
 
 /// Инкрементально обновляемый кеш токенов cURL для текущего содержимого редактора.
 struct CurlHighlighter {
-    palette: SyntaxPalette,
     tokens: Vec<(Range<usize>, TokenKind)>,
 }
 
 impl CurlHighlighter {
     fn new() -> Self {
-        Self {
-            palette: SyntaxPalette::dark(),
-            tokens: Vec::new(),
-        }
+        Self { tokens: Vec::new() }
     }
 
-    /// Преобразует категорию токена в стиль GPUI с выделением фона для переменных.
+    /// Преобразует категорию токена в стиль GPUI с актуальной палитрой активной темы.
     fn style_for(&self, kind: TokenKind) -> HighlightStyle {
+        let palette = active_syntax_palette();
         match kind {
             TokenKind::Plain => HighlightStyle {
-                color: Some(self.palette.plain),
+                color: Some(palette.plain),
                 ..Default::default()
             },
             TokenKind::Command => HighlightStyle {
-                color: Some(self.palette.command),
+                color: Some(palette.command),
                 font_weight: Some(FontWeight::SEMIBOLD),
                 ..Default::default()
             },
             TokenKind::Flag => HighlightStyle {
-                color: Some(self.palette.flag),
+                color: Some(palette.flag),
                 ..Default::default()
             },
             TokenKind::Url => HighlightStyle {
-                color: Some(self.palette.url),
+                color: Some(palette.url),
                 ..Default::default()
             },
             TokenKind::String => HighlightStyle {
-                color: Some(self.palette.string),
+                color: Some(palette.string),
                 ..Default::default()
             },
             TokenKind::Number => HighlightStyle {
-                color: Some(self.palette.number),
+                color: Some(palette.number),
                 ..Default::default()
             },
             TokenKind::Variable => HighlightStyle {
-                color: Some(self.palette.variable_fg),
-                background_color: Some(self.palette.variable_bg),
+                color: Some(palette.variable_fg),
+                background_color: Some(palette.variable_bg),
                 font_weight: Some(FontWeight::MEDIUM),
                 ..Default::default()
             },
             TokenKind::VariableInvalid => HighlightStyle {
-                color: Some(self.palette.variable_invalid_fg),
-                background_color: Some(self.palette.variable_invalid_bg),
+                color: Some(palette.variable_invalid_fg),
+                background_color: Some(palette.variable_invalid_bg),
                 ..Default::default()
             },
             TokenKind::Escape => HighlightStyle {
-                color: Some(self.palette.escape),
+                color: Some(palette.escape),
                 ..Default::default()
             },
             TokenKind::Comment => HighlightStyle {
-                color: Some(self.palette.comment),
+                color: Some(palette.comment),
                 ..Default::default()
             },
         }

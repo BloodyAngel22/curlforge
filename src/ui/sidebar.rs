@@ -11,7 +11,7 @@ use gpui_kit::{
         input::{Input, InputState},
         menu::{ContextMenuExt, PopupMenu, PopupMenuItem},
     },
-    div, hsla,
+    div,
     prelude::FluentBuilder,
     px, uniform_list,
 };
@@ -20,12 +20,13 @@ use crate::model::{CollectionId, CollectionMeta, RequestId, TreeRow};
 
 use super::app::CurlForgeApp;
 use super::commands::build_collection_paths;
-use super::components::{empty_state, icon_button, section_header};
-use super::theme::{Metrics, SurfaceColors};
+use super::components::{empty_state, icon_button_d, section_header};
+use super::theme::{DensityMetrics, Metrics, SurfaceColors, transparent};
 
 /// Контекстные данные для рендера левой панели `Requests`.
 pub struct SidebarRenderInput<'a> {
     pub colors: &'a SurfaceColors,
+    pub density: &'a DensityMetrics,
     pub rows: Vec<TreeRow>,
     pub collections: Vec<CollectionMeta>,
     pub active_request_id: Option<RequestId>,
@@ -42,6 +43,7 @@ pub fn render_sidebar(
     cx: &mut Context<CurlForgeApp>,
 ) -> impl IntoElement + use<> {
     let colors = *input.colors;
+    let dm = *input.density;
     let total_rows = input.rows.len();
     let active_id = input.active_request_id;
     let all_cols = input.collections;
@@ -60,27 +62,28 @@ pub fn render_sidebar(
         .flex_col()
         .child(
             div()
-                .h(px(Metrics::PANEL_HEADER_H))
+                .h(px(dm.panel_header_h))
                 .flex_none()
-                .px(px(Metrics::SPACE_3))
+                .px(px(dm.pad_md))
                 .bg(colors.panel_header_bg)
                 .border_b_1()
                 .border_color(colors.separator)
                 .flex()
                 .items_center()
                 .justify_between()
-                .gap(px(Metrics::SPACE_2))
+                .gap(px(dm.gap_md))
                 .child(section_header("REQUESTS", Some(request_count), &colors))
                 .child(
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(Metrics::SPACE_1))
+                        .gap(px(dm.gap_sm))
                         .child(
-                            icon_button(
+                            icon_button_d(
                                 "import-request-btn",
                                 LucideIcon::Download,
                                 "Import request with adapter",
+                                &dm,
                             )
                             .on_click(cx.listener(
                                 |this, _, window, cx| {
@@ -89,10 +92,11 @@ pub fn render_sidebar(
                             )),
                         )
                         .child(
-                            icon_button(
+                            icon_button_d(
                                 "new-collection-btn",
                                 LucideIcon::FolderPlus,
                                 "New collection",
+                                &dm,
                             )
                             .on_click(cx.listener(
                                 |this, _, window, cx| {
@@ -101,36 +105,28 @@ pub fn render_sidebar(
                             )),
                         )
                         .child(
-                            icon_button("new-request-btn", IconName::Plus, "New request (Ctrl+N)")
-                                .on_click(cx.listener(|this, _, window, cx| {
+                            icon_button_d(
+                                "new-request-btn",
+                                IconName::Plus,
+                                "New request (Ctrl+N)",
+                                &dm,
+                            )
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
                                     this.create_new_request_in(None, window, cx);
-                                })),
+                                },
+                            )),
                         ),
                 ),
         )
         .child(
             div()
                 .flex_none()
-                .px(px(Metrics::SPACE_2))
-                .py(px(Metrics::SPACE_2))
+                .px(px(dm.pad_sm))
+                .py(px(dm.pad_sm))
                 .border_b_1()
                 .border_color(colors.separator)
-                .flex()
-                .flex_col()
-                .gap(px(6.0))
-                .child(Input::new(&search_input).cleanable(true))
-                .child(
-                    Button::new("sidebar-import-request-btn")
-                        .secondary()
-                        .w_full()
-                        .h(px(Metrics::CONTROL_H))
-                        .icon(LucideIcon::Download)
-                        .label("Import request")
-                        .tooltip("Convert an external config into a cURL request using an adapter")
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.open_import_modal(None, None, window, cx);
-                        })),
-                ),
+                .child(Input::new(&search_input).cleanable(true).h(px(dm.input_h))),
         )
         .child(if total_rows == 0 {
             div()
@@ -144,29 +140,31 @@ pub fn render_sidebar(
                     empty_state(
                         LucideIcon::Folder,
                         "No saved requests",
-                        "Create a request or organize your work into collections.",
+                        "Create a request or import from an adapter to get started.",
                         &colors,
                     )
                     .child(
                         div()
-                            .pt(px(Metrics::SPACE_2))
+                            .pt(px(dm.gap_md))
                             .flex()
+                            .flex_wrap()
                             .items_center()
-                            .gap(px(Metrics::SPACE_2))
+                            .justify_center()
+                            .gap(px(dm.gap_md))
                             .child(
                                 Button::new("sidebar-empty-new-req")
                                     .primary()
-                                    .h(px(Metrics::CONTROL_H))
+                                    .h(px(dm.btn_h))
                                     .icon(IconName::Plus)
-                                    .label("New request")
+                                    .label("New")
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.create_new_request_in(None, window, cx);
                                     })),
                             )
                             .child(
                                 Button::new("sidebar-empty-import-req")
-                                    .ghost()
-                                    .h(px(Metrics::CONTROL_H))
+                                    .secondary()
+                                    .h(px(dm.btn_h))
                                     .icon(LucideIcon::Download)
                                     .label("Import")
                                     .on_click(cx.listener(|this, _, window, cx| {
@@ -216,6 +214,7 @@ pub fn render_sidebar(
                                         *is_expanded,
                                         *request_count,
                                         &colors,
+                                        &dm,
                                         &all_cols,
                                         &view,
                                         &app_entity,
@@ -235,6 +234,7 @@ pub fn render_sidebar(
                                         *depth,
                                         active_id.as_ref() == Some(id),
                                         &colors,
+                                        &dm,
                                         &all_cols,
                                         &view,
                                         &app_entity,
@@ -320,15 +320,15 @@ pub fn render_sidebar(
         )
         .child(
             div()
-                .h(px(Metrics::STATUS_BAR_H))
+                .h(px(dm.status_bar_h))
                 .flex_none()
-                .px(px(Metrics::SPACE_3))
+                .px(px(dm.pad_md))
                 .border_t_1()
                 .border_color(colors.separator)
                 .flex()
                 .items_center()
                 .justify_between()
-                .text_size(px(Metrics::FONT_CAPTION))
+                .text_size(px(dm.font_caption))
                 .text_color(colors.text_muted)
                 .child(storage_label)
                 .child(format!(
@@ -351,6 +351,7 @@ fn render_collection_row(
     is_expanded: bool,
     request_count: usize,
     colors: &SurfaceColors,
+    dm: &DensityMetrics,
     all_cols: &[CollectionMeta],
     _view: &Entity<CurlForgeApp>,
     app_weak: &gpui_kit::WeakEntity<CurlForgeApp>,
@@ -366,10 +367,10 @@ fn render_collection_row(
 
     div()
         .id(("col-row", idx))
-        .h(px(Metrics::TREE_ROW_H))
+        .h(px(dm.tree_row_h))
         .w_full()
         .pl(indent)
-        .pr(px(Metrics::SPACE_2))
+        .pr(px(dm.pad_sm))
         .rounded(px(Metrics::RADIUS_MD))
         .flex()
         .items_center()
@@ -490,7 +491,7 @@ fn render_collection_row(
                 )
                 .child(
                     div()
-                        .text_size(px(Metrics::FONT_SECONDARY))
+                        .text_size(px(dm.font_secondary))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(colors.text_primary)
                         .truncate()
@@ -503,7 +504,7 @@ fn render_collection_row(
                     .px(px(5.0))
                     .rounded(px(Metrics::RADIUS_SM))
                     .bg(colors.app_bg)
-                    .text_size(px(11.0))
+                    .text_size(px(dm.font_caption))
                     .text_color(colors.text_muted)
                     .child(request_count.to_string()),
             )
@@ -519,6 +520,7 @@ fn render_request_row(
     depth: usize,
     is_active: bool,
     colors: &SurfaceColors,
+    dm: &DensityMetrics,
     all_cols: &[CollectionMeta],
     _view: &Entity<CurlForgeApp>,
     app_weak: &gpui_kit::WeakEntity<CurlForgeApp>,
@@ -534,10 +536,10 @@ fn render_request_row(
 
     div()
         .id(("req-row", idx))
-        .h(px(Metrics::TREE_ROW_H))
+        .h(px(dm.tree_row_h))
         .w_full()
         .pl(indent)
-        .pr(px(Metrics::SPACE_2))
+        .pr(px(dm.pad_sm))
         .rounded(px(Metrics::RADIUS_MD))
         .flex()
         .items_center()
@@ -547,12 +549,12 @@ fn render_request_row(
         .border_color(if is_active {
             colors.accent
         } else {
-            hsla(0.0, 0.0, 0.0, 0.0)
+            transparent()
         })
         .bg(if is_active {
             colors.active_row
         } else {
-            hsla(0.0, 0.0, 0.0, 0.0)
+            transparent()
         })
         .when(!is_active, |el| el.hover(|s| s.bg(colors.hover_row)))
         .active(|s| s.bg(colors.pressed_row))
@@ -635,7 +637,7 @@ fn render_request_row(
                         } else {
                             colors.app_bg
                         })
-                        .text_size(px(10.0))
+                        .text_size(px(10.5))
                         .font_weight(FontWeight::BOLD)
                         .text_color(if is_active {
                             colors.accent_text
@@ -646,7 +648,7 @@ fn render_request_row(
                 )
                 .child(
                     div()
-                        .text_size(px(Metrics::FONT_SECONDARY))
+                        .text_size(px(dm.font_secondary))
                         .font_weight(if is_active {
                             FontWeight::SEMIBOLD
                         } else {

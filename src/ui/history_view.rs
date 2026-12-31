@@ -10,12 +10,12 @@ use gpui_kit::{
     StatefulInteractiveElement, Styled, UniformListScrollHandle,
     assets::IconName as LucideIcon,
     component::{
-        Disableable, Icon, IconName, Sizable,
+        Disableable, Icon, IconName,
         button::{Button, ButtonVariants},
     },
-    div, hsla,
+    div,
     prelude::FluentBuilder,
-    px, rgb, uniform_list,
+    px, uniform_list,
 };
 
 use crate::model::{
@@ -28,10 +28,11 @@ use crate::model::{
 };
 
 use super::components::{
-    empty_state, error_state, icon_button, loading_state, segmented_tab, status_badge,
+    empty_state, error_state, icon_button_d, loading_state, segmented_tab_d, status_badge,
+    warning_banner,
 };
 use super::response_view::{PrettyState, RequestResponseSlot, ResponseViewMode, TreeState};
-use super::theme::{Metrics, SurfaceColors, SyntaxPalette};
+use super::theme::{DensityMetrics, Metrics, SurfaceColors, active_syntax_palette, transparent};
 
 /// Верхний переключатель области ответа.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -192,6 +193,7 @@ impl HistoryUiState {
 /// Отрисовывает переключатель `Response | History` для общей шапки панели.
 pub fn render_pane_mode_toggle(
     colors: &SurfaceColors,
+    dm: &DensityMetrics,
     mode: ResponsePaneMode,
     history_count: usize,
     cx: &mut Context<super::app::CurlForgeApp>,
@@ -212,22 +214,24 @@ pub fn render_pane_mode_toggle(
         .border_color(colors.separator)
         .gap(px(2.0))
         .child(
-            segmented_tab(
+            segmented_tab_d(
                 "pane-tab-response",
                 "Response",
                 mode == ResponsePaneMode::Response,
                 colors,
+                dm,
             )
             .on_click(cx.listener(|this, _, window, cx| {
                 this.set_response_pane_mode(ResponsePaneMode::Response, window, cx);
             })),
         )
         .child(
-            segmented_tab(
+            segmented_tab_d(
                 "pane-tab-history",
                 hist_label,
                 mode == ResponsePaneMode::History,
                 colors,
+                dm,
             )
             .on_click(cx.listener(|this, _, window, cx| {
                 this.set_response_pane_mode(ResponsePaneMode::History, window, cx);
@@ -238,13 +242,15 @@ pub fn render_pane_mode_toggle(
 /// Отрисовывает панель `History` (список, просмотр снимка или сравнение двух выполнений).
 pub fn render_history_panel(
     colors: &SurfaceColors,
+    dm: &DensityMetrics,
+    editor_font_size: f32,
     ui: &HistoryUiState,
     cx: &mut Context<super::app::CurlForgeApp>,
 ) -> impl IntoElement + use<> {
     let body: gpui_kit::AnyElement = if ui.compare_active {
-        render_compare_view(colors, ui, cx).into_any_element()
+        render_compare_view(colors, dm, editor_font_size, ui, cx).into_any_element()
     } else {
-        render_list_and_detail_view(colors, ui, cx).into_any_element()
+        render_list_and_detail_view(colors, dm, editor_font_size, ui, cx).into_any_element()
     };
 
     div()
@@ -255,18 +261,19 @@ pub fn render_history_panel(
         // Верхняя шапка с переключателем Response | History и кнопками управления.
         .child(
             div()
-                .h(px(Metrics::PANEL_HEADER_H))
+                .h(px(dm.panel_header_h))
                 .flex_none()
-                .px(px(Metrics::SPACE_3))
+                .px(px(dm.pad_md))
                 .bg(colors.panel_header_bg)
                 .border_b_1()
                 .border_color(colors.separator)
                 .flex()
                 .items_center()
                 .justify_between()
-                .gap(px(Metrics::SPACE_2))
+                .gap(px(dm.gap_md))
                 .child(render_pane_mode_toggle(
                     colors,
+                    dm,
                     ResponsePaneMode::History,
                     ui.runs.len(),
                     cx,
@@ -275,13 +282,13 @@ pub fn render_history_panel(
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(Metrics::SPACE_1))
+                        .gap(px(dm.gap_sm))
                         .when(!ui.compare_active, |el| {
                             let can_compare = ui.selected_compare_count() == 2;
                             el.child(
                                 Button::new("hist-compare-btn")
                                     .primary()
-                                    .h(px(Metrics::CONTROL_H))
+                                    .h(px(dm.btn_h))
                                     .disabled(!can_compare)
                                     .icon(LucideIcon::GitCompareArrows)
                                     .label(if can_compare {
@@ -295,10 +302,11 @@ pub fn render_history_panel(
                                     })),
                             )
                             .child(
-                                icon_button(
+                                icon_button_d(
                                     "hist-clear-btn",
                                     LucideIcon::Trash,
                                     "Clear history for this request",
+                                    dm,
                                 )
                                 .disabled(ui.runs.is_empty())
                                 .on_click(cx.listener(
@@ -309,10 +317,11 @@ pub fn render_history_panel(
                             )
                         })
                         .child(
-                            icon_button(
+                            icon_button_d(
                                 "hist-settings-btn",
                                 LucideIcon::Settings2,
                                 "History & Storage settings (Ctrl+,)",
+                                dm,
                             )
                             .on_click(cx.listener(
                                 |this, _, window, cx| {
@@ -327,10 +336,12 @@ pub fn render_history_panel(
 
 fn render_list_and_detail_view(
     colors: &SurfaceColors,
+    dm: &DensityMetrics,
+    editor_font_size: f32,
     ui: &HistoryUiState,
     cx: &mut Context<super::app::CurlForgeApp>,
 ) -> impl IntoElement + use<> {
-    let filter_bar = render_filter_bar(colors, ui, cx);
+    let filter_bar = render_filter_bar(colors, dm, ui, cx);
     let list_section: gpui_kit::AnyElement = if ui.loading_list && ui.runs.is_empty() {
         loading_state(
             "Loading history…",
@@ -354,6 +365,7 @@ fn render_list_and_detail_view(
         let cmp_left = ui.compare_left.clone();
         let cmp_right = ui.compare_right.clone();
         let colors_copy = *colors;
+        let dm_copy = *dm;
         let count = rows.len();
         let app_entity = cx.entity();
 
@@ -375,26 +387,18 @@ fn render_list_and_detail_view(
 
                     div()
                         .id(("hist-row", ix))
-                        .h(px(Metrics::HISTORY_ROW_H))
-                        .px(px(Metrics::SPACE_2))
+                        .h(px(dm_copy.history_row_h))
+                        .pr(px(dm_copy.pad_sm))
                         .flex()
                         .items_center()
                         .justify_between()
-                        .gap(px(Metrics::SPACE_2))
+                        .gap(px(dm_copy.gap_md))
                         .border_b_1()
                         .border_color(colors_copy.separator)
-                        .border_l_2()
-                        .border_color(if is_active {
-                            colors_copy.accent
-                        } else if is_cmp {
-                            colors_copy.accent_text
-                        } else {
-                            colors_copy.separator
-                        })
                         .bg(if is_active || is_cmp {
                             colors_copy.active_row
                         } else {
-                            hsla(0.0, 0.0, 0.0, 0.0)
+                            transparent()
                         })
                         .hover(|s| s.bg(colors_copy.hover_row))
                         .cursor_pointer()
@@ -407,14 +411,25 @@ fn render_list_and_detail_view(
                             div()
                                 .flex()
                                 .items_center()
-                                .gap(px(Metrics::SPACE_2))
+                                .gap(px(dm_copy.gap_md))
                                 .min_w_0()
+                                .h_full()
                                 .child(
-                                    // Увеличенная область нажатия 32×32 px вокруг флажка сравнения 18×18 px.
+                                    // Отдельный индикатор слева, чтобы не перезаписывать нижнюю рамку разделителя.
+                                    div().w(px(2.0)).h_full().flex_none().bg(if is_active {
+                                        colors_copy.accent
+                                    } else if is_cmp {
+                                        colors_copy.accent_text
+                                    } else {
+                                        transparent()
+                                    }),
+                                )
+                                .child(
+                                    // Удобная область нажатия вокруг флажка сравнения.
                                     div()
                                         .id(("hist-cmp-check", ix))
-                                        .w(px(Metrics::ICON_BTN))
-                                        .h(px(Metrics::ICON_BTN))
+                                        .w(px(dm_copy.icon_btn))
+                                        .h(px(dm_copy.icon_btn))
                                         .flex_none()
                                         .rounded(px(Metrics::RADIUS_MD))
                                         .flex()
@@ -444,7 +459,7 @@ fn render_list_and_detail_view(
                                                 .bg(if is_cmp {
                                                     colors_copy.accent_soft
                                                 } else {
-                                                    colors_copy.editor_bg
+                                                    colors_copy.input_bg
                                                 })
                                                 .flex()
                                                 .items_center()
@@ -465,7 +480,7 @@ fn render_list_and_detail_view(
                                 ))
                                 .child(
                                     div()
-                                        .text_size(px(Metrics::FONT_SECONDARY))
+                                        .text_size(px(dm_copy.font_secondary))
                                         .text_color(colors_copy.text_primary)
                                         .truncate()
                                         .child(format_timestamp_utc(run.started_at_ms)),
@@ -476,7 +491,7 @@ fn render_list_and_detail_view(
                                         .py(px(1.0))
                                         .rounded(px(Metrics::RADIUS_SM))
                                         .bg(colors_copy.elevated_bg)
-                                        .text_size(px(Metrics::FONT_CAPTION))
+                                        .text_size(px(dm_copy.font_caption))
                                         .text_color(colors_copy.text_secondary)
                                         .child(run.profile_name.clone()),
                                 ),
@@ -485,11 +500,11 @@ fn render_list_and_detail_view(
                             div()
                                 .flex()
                                 .items_center()
-                                .gap(px(Metrics::SPACE_2))
+                                .gap(px(dm_copy.gap_md))
                                 .flex_none()
                                 .child(
                                     div()
-                                        .text_size(px(Metrics::FONT_SECONDARY))
+                                        .text_size(px(dm_copy.font_secondary))
                                         .text_color(colors_copy.text_secondary)
                                         .child(format_duration_display(
                                             std::time::Duration::from_millis(run.duration_ms),
@@ -499,15 +514,15 @@ fn render_list_and_detail_view(
                                     div()
                                         .min_w(px(60.0))
                                         .text_right()
-                                        .text_size(px(Metrics::FONT_CAPTION))
+                                        .text_size(px(dm_copy.font_caption))
                                         .text_color(colors_copy.text_muted)
                                         .child(format_byte_size(run.response_size as usize)),
                                 )
                                 .child(
                                     div()
                                         .id(("hist-pin-btn", ix))
-                                        .w(px(Metrics::ICON_BTN))
-                                        .h(px(Metrics::ICON_BTN))
+                                        .w(px(dm_copy.icon_btn))
+                                        .h(px(dm_copy.icon_btn))
                                         .rounded(px(Metrics::RADIUS_MD))
                                         .cursor_pointer()
                                         .flex()
@@ -549,7 +564,13 @@ fn render_list_and_detail_view(
             .min_h_0()
             .flex()
             .flex_col()
-            .child(render_selected_run_detail(colors, ui, cx))
+            .child(render_selected_run_detail(
+                colors,
+                dm,
+                editor_font_size,
+                ui,
+                cx,
+            ))
             .into_any_element();
     }
 
@@ -571,6 +592,7 @@ fn render_list_and_detail_view(
 
 fn render_filter_bar(
     colors: &SurfaceColors,
+    dm: &DensityMetrics,
     ui: &HistoryUiState,
     cx: &mut Context<super::app::CurlForgeApp>,
 ) -> impl IntoElement + use<> {
@@ -585,55 +607,64 @@ fn render_filter_bar(
     };
 
     div()
-        .h(px(Metrics::FILTER_BAR_H))
+        .h(px(dm.filter_bar_h))
         .flex_none()
-        .px(px(Metrics::SPACE_3))
+        .px(px(dm.pad_md))
         .bg(colors.sidebar_bg)
         .border_b_1()
         .border_color(colors.separator)
         .flex()
         .items_center()
         .justify_between()
-        .gap(px(Metrics::SPACE_2))
+        .gap(px(dm.gap_md))
         .child(
             div()
                 .flex()
                 .items_center()
-                .gap(px(Metrics::SPACE_1))
+                .gap(px(dm.gap_sm))
                 .child(
-                    segmented_tab("hist-f-all", "All", ui.filter == HistoryFilter::All, colors)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.set_history_filter(HistoryFilter::All, cx);
-                        })),
+                    segmented_tab_d(
+                        "hist-f-all",
+                        "All",
+                        ui.filter == HistoryFilter::All,
+                        colors,
+                        dm,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.set_history_filter(HistoryFilter::All, cx);
+                    })),
                 )
                 .child(
-                    segmented_tab(
+                    segmented_tab_d(
                         "hist-f-success",
                         "Success",
                         ui.filter == HistoryFilter::Success,
                         colors,
+                        dm,
                     )
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.set_history_filter(HistoryFilter::Success, cx);
                     })),
                 )
                 .child(
-                    segmented_tab(
+                    segmented_tab_d(
                         "hist-f-errors",
                         "Errors",
                         ui.filter == HistoryFilter::Errors,
                         colors,
+                        dm,
                     )
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.set_history_filter(HistoryFilter::Errors, cx);
                     })),
                 )
                 .child(
-                    segmented_tab(
+                    segmented_tab_d(
                         "hist-f-pinned",
                         "Pinned",
                         ui.filter == HistoryFilter::Pinned,
                         colors,
+                        dm,
                     )
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.set_history_filter(HistoryFilter::Pinned, cx);
@@ -644,7 +675,7 @@ fn render_filter_bar(
             el.child(
                 Button::new("hist-profile-filter")
                     .secondary()
-                    .h(px(Metrics::CONTROL_H))
+                    .h(px(dm.btn_h))
                     .label(profile_label)
                     .tooltip("Cycle profile filter")
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -656,11 +687,12 @@ fn render_filter_bar(
 
 fn render_back_to_history_button(
     id: &'static str,
+    dm: &DensityMetrics,
     cx: &mut Context<super::app::CurlForgeApp>,
 ) -> impl IntoElement + use<> {
     Button::new(id)
         .secondary()
-        .h(px(Metrics::CONTROL_H))
+        .h(px(dm.btn_h))
         .icon(LucideIcon::ArrowLeft)
         .label("Back to history")
         .tooltip("Return to execution history list (Esc)")
@@ -671,6 +703,8 @@ fn render_back_to_history_button(
 
 fn render_selected_run_detail(
     colors: &SurfaceColors,
+    dm: &DensityMetrics,
+    editor_font_size: f32,
     ui: &HistoryUiState,
     cx: &mut Context<super::app::CurlForgeApp>,
 ) -> impl IntoElement + use<> {
@@ -681,26 +715,25 @@ fn render_selected_run_detail(
             .flex_col()
             .child(
                 div()
-                    .h(px(32.0))
+                    .h(px(dm.filter_bar_h))
                     .flex_none()
-                    .px(px(8.0))
+                    .px(px(dm.pad_sm))
                     .bg(colors.sidebar_bg)
                     .border_b_1()
-                    .border_color(colors.border)
+                    .border_color(colors.separator)
                     .flex()
                     .items_center()
-                    .child(render_back_to_history_button("hist-det-back-loading", cx)),
+                    .child(render_back_to_history_button(
+                        "hist-det-back-loading",
+                        dm,
+                        cx,
+                    )),
             )
-            .child(
-                div()
-                    .flex_1()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_xs()
-                    .text_color(colors.text_muted)
-                    .child("Loading saved execution…"),
-            )
+            .child(loading_state(
+                "Loading saved execution…",
+                "Reading response metadata and body from local storage.",
+                colors,
+            ))
             .into_any_element();
     }
     if let Some(err) = &ui.detail_error {
@@ -710,23 +743,17 @@ fn render_selected_run_detail(
             .flex_col()
             .child(
                 div()
-                    .h(px(32.0))
+                    .h(px(dm.filter_bar_h))
                     .flex_none()
-                    .px(px(8.0))
+                    .px(px(dm.pad_sm))
                     .bg(colors.sidebar_bg)
                     .border_b_1()
-                    .border_color(colors.border)
+                    .border_color(colors.separator)
                     .flex()
                     .items_center()
-                    .child(render_back_to_history_button("hist-det-back-error", cx)),
+                    .child(render_back_to_history_button("hist-det-back-error", dm, cx)),
             )
-            .child(
-                div()
-                    .p(px(12.0))
-                    .text_xs()
-                    .text_color(colors.danger)
-                    .child(err.clone()),
-            )
+            .child(error_state("Failed to load execution", err.clone(), colors))
             .into_any_element();
     }
     let Some(detail) = &ui.selected_detail else {
@@ -747,33 +774,18 @@ fn render_selected_run_detail(
                        label: &'static str,
                        target: HistoryDetailTab,
                        cx: &mut Context<super::app::CurlForgeApp>| {
-        let active = ui.detail_sub_tab == target;
-        div()
-            .id(id)
-            .px(px(6.0))
-            .py(px(2.0))
-            .rounded(px(4.0))
-            .cursor_pointer()
-            .text_xs()
-            .bg(if active {
-                colors.active_row
-            } else {
-                hsla(0.0, 0.0, 0.0, 0.0)
-            })
-            .text_color(if active {
-                colors.text_primary
-            } else {
-                colors.text_muted
-            })
-            .on_click(cx.listener(move |this, _, _, cx| {
+        segmented_tab_d(id, label, ui.detail_sub_tab == target, colors, dm).on_click(cx.listener(
+            move |this, _, _, cx| {
                 this.set_history_detail_tab(target, cx);
-            }))
-            .child(label)
+            },
+        ))
     };
 
     let content: gpui_kit::AnyElement = match ui.detail_sub_tab {
-        HistoryDetailTab::Response => render_history_response_body(colors, ui, detail, cx),
-        HistoryDetailTab::Snapshot => render_history_snapshot_body(colors, detail),
+        HistoryDetailTab::Response => {
+            render_history_response_body(colors, dm, editor_font_size, ui, detail, cx)
+        }
+        HistoryDetailTab::Snapshot => render_history_snapshot_body(colors, dm, detail),
     };
 
     div()
@@ -783,9 +795,9 @@ fn render_selected_run_detail(
         // Верхняя панель с кнопкой возврата к списку и явной меткой исторического снимка.
         .child(
             div()
-                .min_h(px(Metrics::PANEL_HEADER_H))
+                .min_h(px(dm.panel_header_h))
                 .flex_none()
-                .px(px(Metrics::SPACE_3))
+                .px(px(dm.pad_md))
                 .py(px(6.0))
                 .bg(colors.warning_bg)
                 .border_b_1()
@@ -793,19 +805,19 @@ fn render_selected_run_detail(
                 .flex()
                 .items_center()
                 .justify_between()
-                .gap(px(Metrics::SPACE_2))
+                .gap(px(dm.gap_md))
                 .child(
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(Metrics::SPACE_2))
+                        .gap(px(dm.gap_md))
                         .min_w_0()
                         .overflow_hidden()
-                        .child(
-                            div()
-                                .flex_none()
-                                .child(render_back_to_history_button("hist-det-back", cx)),
-                        )
+                        .child(div().flex_none().child(render_back_to_history_button(
+                            "hist-det-back",
+                            dm,
+                            cx,
+                        )))
                         .child(
                             div()
                                 .w(px(1.0))
@@ -848,7 +860,7 @@ fn render_selected_run_detail(
                         .child(
                             Button::new("hist-det-restore")
                                 .secondary()
-                                .h(px(Metrics::CONTROL_H))
+                                .h(px(dm.btn_h))
                                 .icon(LucideIcon::RotateCcw)
                                 .label("Restore")
                                 .tooltip("Restore snapshot parameters (does not auto-send)")
@@ -857,20 +869,22 @@ fn render_selected_run_detail(
                                 })),
                         )
                         .child(
-                            icon_button(
+                            icon_button_d(
                                 "hist-det-copy",
                                 IconName::Copy,
                                 "Copy saved response body",
+                                dm,
                             )
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.copy_selected_history_body(cx);
                             })),
                         )
                         .child(
-                            icon_button(
+                            icon_button_d(
                                 "hist-det-pin",
                                 LucideIcon::Pin,
                                 if is_pinned { "Unpin run" } else { "Pin run" },
+                                dm,
                             )
                             .on_click(cx.listener(
                                 move |this, _, _, cx| {
@@ -879,7 +893,7 @@ fn render_selected_run_detail(
                             )),
                         )
                         .child(
-                            icon_button("hist-det-del", LucideIcon::Trash, "Delete this run")
+                            icon_button_d("hist-det-del", LucideIcon::Trash, "Delete this run", dm)
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.delete_history_run(run_id_del.clone(), cx);
                                 })),
@@ -892,6 +906,8 @@ fn render_selected_run_detail(
 
 fn render_history_response_body(
     colors: &SurfaceColors,
+    dm: &DensityMetrics,
+    editor_font_size: f32,
     ui: &HistoryUiState,
     detail: &HistoryRunDetail,
     cx: &mut Context<super::app::CurlForgeApp>,
@@ -900,28 +916,11 @@ fn render_history_response_body(
                     label: &'static str,
                     target: ResponseViewMode,
                     cx: &mut Context<super::app::CurlForgeApp>| {
-        let active = ui.detail_view_mode == target;
-        div()
-            .id(id)
-            .px(px(6.0))
-            .py(px(1.0))
-            .rounded(px(3.0))
-            .cursor_pointer()
-            .text_xs()
-            .bg(if active {
-                colors.active_row
-            } else {
-                hsla(0.0, 0.0, 0.0, 0.0)
-            })
-            .text_color(if active {
-                colors.text_primary
-            } else {
-                colors.text_muted
-            })
-            .on_click(cx.listener(move |this, _, _, cx| {
+        segmented_tab_d(id, label, ui.detail_view_mode == target, colors, dm).on_click(cx.listener(
+            move |this, _, _, cx| {
                 this.set_history_detail_view_mode(target, cx);
-            }))
-            .child(label)
+            },
+        ))
     };
 
     if detail.meta.status_code.is_none() {
@@ -929,47 +928,45 @@ fn render_history_response_body(
             detail.meta.error_message.clone().unwrap_or_else(|| {
                 "Execution failed before receiving an HTTP response.".to_string()
             });
-        return div()
-            .size_full()
-            .p(px(12.0))
-            .text_xs()
-            .text_color(colors.danger)
-            .child(msg)
-            .into_any_element();
+        return error_state("Execution failed", msg, colors).into_any_element();
     }
 
     let body_content: gpui_kit::AnyElement = match ui.detail_view_mode {
         ResponseViewMode::Headers => {
             if detail.headers.is_empty() {
                 div()
-                    .p(px(12.0))
-                    .text_xs()
+                    .p(px(dm.pad_md))
+                    .text_size(px(dm.font_caption))
                     .text_color(colors.text_muted)
                     .child("No headers stored.")
                     .into_any_element()
             } else {
+                let header_name_color = active_syntax_palette().header_name;
                 let mut col = div()
                     .id("hist-headers-scroll")
                     .size_full()
                     .overflow_y_scroll()
+                    .bg(colors.editor_bg)
+                    .p(px(dm.pad_sm))
                     .flex()
                     .flex_col();
                 for (ix, h) in detail.headers.iter().enumerate() {
                     col = col.child(
                         div()
                             .id(("hist-hdr", ix))
-                            .px(px(10.0))
-                            .py(px(3.0))
+                            .px(px(dm.pad_sm))
+                            .py(px(Metrics::SPACE_1))
                             .border_b_1()
-                            .border_color(colors.border)
+                            .border_color(colors.separator)
                             .flex()
-                            .gap(px(10.0))
-                            .text_xs()
+                            .gap(px(dm.gap_md))
+                            .text_size(px(dm.font_caption))
                             .child(
                                 div()
                                     .w(px(180.0))
                                     .flex_none()
-                                    .text_color(colors.accent)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(header_name_color)
                                     .child(h.name.clone()),
                             )
                             .child(
@@ -984,28 +981,29 @@ fn render_history_response_body(
             }
         }
         ResponseViewMode::Tree => match &ui.detail_slot.tree {
-            TreeState::Building => div()
-                .p(px(12.0))
-                .text_xs()
-                .text_color(colors.text_muted)
-                .child("Building tree…")
-                .into_any_element(),
+            TreeState::Building => loading_state(
+                "Building tree…",
+                "Preparing nodes from saved response.",
+                colors,
+            )
+            .into_any_element(),
             TreeState::Unsupported(msg) => div()
-                .p(px(12.0))
-                .text_xs()
+                .p(px(dm.pad_md))
+                .text_size(px(dm.font_caption))
                 .text_color(colors.text_muted)
                 .child(msg.clone())
                 .into_any_element(),
             TreeState::NotBuilt => div()
-                .p(px(12.0))
-                .text_xs()
+                .p(px(dm.pad_md))
+                .text_size(px(dm.font_caption))
                 .text_color(colors.text_muted)
                 .child("Preparing tree…")
                 .into_any_element(),
             TreeState::Ready(tree) => {
                 let rows = tree.visible_rows().to_vec();
                 let colors_copy = *colors;
-                let palette = SyntaxPalette::dark();
+                let dm_copy = *dm;
+                let palette = active_syntax_palette();
                 let app_entity = cx.entity();
                 uniform_list("hist-tree-list", rows.len(), move |range, _window, _cx| {
                     range
@@ -1017,13 +1015,13 @@ fn render_history_response_body(
                             let a_tree = app_entity.clone();
                             div()
                                 .id(("hist-tree-row", ix))
-                                .h(px(Metrics::RESPONSE_TREE_ROW_H))
+                                .h(px(dm_copy.response_tree_row_h))
                                 .pl(indent)
-                                .pr(px(Metrics::SPACE_2))
+                                .pr(px(dm_copy.pad_sm))
                                 .flex()
                                 .items_center()
-                                .gap(px(6.0))
-                                .text_size(px(Metrics::FONT_SECONDARY))
+                                .gap(px(dm_copy.gap_sm))
+                                .text_size(px(dm_copy.font_secondary))
                                 .hover(|s| s.bg(colors_copy.hover_row))
                                 .cursor_pointer()
                                 .on_click(move |_, _, cx| {
@@ -1071,16 +1069,12 @@ fn render_history_response_body(
         },
         ResponseViewMode::Pretty => {
             if detail.body_missing {
-                div()
-                    .p(px(12.0))
-                    .text_xs()
-                    .text_color(colors.warning)
-                    .child("Saved response body file is missing on disk.")
+                warning_banner("Saved response body file is missing on disk.", colors)
                     .into_any_element()
             } else if !detail.meta.has_body {
                 div()
-                    .p(px(12.0))
-                    .text_xs()
+                    .p(px(dm.pad_md))
+                    .text_size(px(dm.font_caption))
                     .text_color(colors.text_muted)
                     .child("Response body was not saved (disabled when this run completed).")
                     .into_any_element()
@@ -1088,13 +1082,14 @@ fn render_history_response_body(
                 match &ui.detail_slot.pretty {
                     PrettyState::Ready(payload) => render_scrollable_text(
                         colors,
+                        editor_font_size,
                         "hist-pretty-scroll",
                         payload.warning.as_deref(),
                         &payload.text,
                     ),
                     _ => div()
-                        .p(px(12.0))
-                        .text_xs()
+                        .p(px(dm.pad_md))
+                        .text_size(px(dm.font_caption))
                         .text_color(colors.text_muted)
                         .child("Formatting response…")
                         .into_any_element(),
@@ -1104,18 +1099,24 @@ fn render_history_response_body(
         ResponseViewMode::Raw => {
             if let Some(bytes) = &detail.body {
                 match std::str::from_utf8(bytes) {
-                    Ok(text) => render_scrollable_text(colors, "hist-raw-scroll", None, text),
+                    Ok(text) => render_scrollable_text(
+                        colors,
+                        editor_font_size,
+                        "hist-raw-scroll",
+                        None,
+                        text,
+                    ),
                     Err(_) => div()
-                        .p(px(12.0))
-                        .text_xs()
+                        .p(px(dm.pad_md))
+                        .text_size(px(dm.font_caption))
                         .text_color(colors.text_muted)
                         .child(format!("Binary response ({} bytes).", bytes.len()))
                         .into_any_element(),
                 }
             } else {
                 div()
-                    .p(px(12.0))
-                    .text_xs()
+                    .p(px(dm.pad_md))
+                    .text_size(px(dm.font_caption))
                     .text_color(colors.text_muted)
                     .child("No body bytes stored for this run.")
                     .into_any_element()
@@ -1129,15 +1130,15 @@ fn render_history_response_body(
         .flex_col()
         .child(
             div()
-                .h(px(26.0))
+                .h(px(dm.filter_bar_h))
                 .flex_none()
-                .px(px(8.0))
+                .px(px(dm.pad_md))
                 .bg(colors.panel_header_bg)
                 .border_b_1()
-                .border_color(colors.border)
+                .border_color(colors.separator)
                 .flex()
                 .items_center()
-                .gap(px(4.0))
+                .gap(px(dm.gap_sm))
                 .child(view_tab(
                     "hist-v-pretty",
                     "Pretty",
@@ -1165,6 +1166,7 @@ fn render_history_response_body(
 
 fn render_scrollable_text(
     colors: &SurfaceColors,
+    editor_font_size: f32,
     id: &'static str,
     warning: Option<&str>,
     text: &str,
@@ -1181,25 +1183,17 @@ fn render_scrollable_text(
         .id(id)
         .size_full()
         .overflow_y_scroll()
-        .p(px(8.0))
+        .bg(colors.editor_bg)
         .flex()
         .flex_col()
-        .gap(px(6.0))
         .when_some(warning, |el, w| {
-            el.child(
-                div()
-                    .px(px(8.0))
-                    .py(px(4.0))
-                    .rounded(px(4.0))
-                    .bg(rgb(0x2a2314))
-                    .text_xs()
-                    .text_color(colors.warning)
-                    .child(w.to_string()),
-            )
+            el.child(warning_banner(w.to_string(), colors))
         })
         .child(
             div()
-                .text_xs()
+                .p(px(Metrics::SPACE_3))
+                .text_size(px(editor_font_size))
+                .line_height(px((editor_font_size * 1.5).round()))
                 .text_color(colors.text_primary)
                 .child(preview),
         )
@@ -1208,37 +1202,40 @@ fn render_scrollable_text(
 
 fn render_history_snapshot_body(
     colors: &SurfaceColors,
+    dm: &DensityMetrics,
     detail: &HistoryRunDetail,
 ) -> gpui_kit::AnyElement {
+    let var_name_color = active_syntax_palette().variable_fg;
     let mut el = div()
         .id("hist-snapshot-scroll")
         .size_full()
         .overflow_y_scroll()
-        .p(px(10.0))
+        .bg(colors.editor_bg)
+        .p(px(dm.pad_md))
         .flex()
         .flex_col()
-        .gap(px(8.0))
+        .gap(px(dm.gap_md))
         .child(
             div()
-                .text_xs()
+                .text_size(px(dm.font_caption))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(colors.text_secondary)
                 .child("Template at execution time"),
         )
         .child(
             div()
-                .p(px(8.0))
-                .rounded(px(5.0))
-                .bg(colors.editor_bg)
+                .p(px(dm.pad_sm))
+                .rounded(px(Metrics::RADIUS_MD))
+                .bg(colors.app_bg)
                 .border_1()
-                .border_color(colors.border)
-                .text_xs()
+                .border_color(colors.separator)
+                .text_size(px(dm.font_secondary))
                 .text_color(colors.text_primary)
                 .child(detail.template.clone()),
         )
         .child(
             div()
-                .text_xs()
+                .text_size(px(dm.font_caption))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(colors.text_secondary)
                 .child("Variables snapshot"),
@@ -1247,7 +1244,7 @@ fn render_history_snapshot_body(
     if detail.variables.is_empty() {
         el = el.child(
             div()
-                .text_xs()
+                .text_size(px(dm.font_caption))
                 .text_color(colors.text_muted)
                 .child("No variables defined in this snapshot."),
         );
@@ -1262,19 +1259,21 @@ fn render_history_snapshot_body(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(8.0))
-                    .text_xs()
+                    .gap(px(dm.gap_md))
+                    .text_size(px(dm.font_caption))
                     .child(
                         div()
-                            .w(px(130.0))
+                            .w(px(140.0))
                             .flex_none()
-                            .text_color(colors.accent)
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(var_name_color)
                             .child(format!("{{{{{}}}}}", var.name)),
                     )
                     .child(
                         div()
-                            .px(px(4.0))
-                            .rounded(px(3.0))
+                            .px(px(6.0))
+                            .py(px(1.0))
+                            .rounded(px(Metrics::RADIUS_SM))
                             .bg(colors.elevated_bg)
                             .text_color(colors.text_muted)
                             .child(var.var_type.clone()),
@@ -1297,6 +1296,8 @@ fn render_history_snapshot_body(
 
 fn render_compare_view(
     colors: &SurfaceColors,
+    dm: &DensityMetrics,
+    editor_font_size: f32,
     ui: &HistoryUiState,
     cx: &mut Context<super::app::CurlForgeApp>,
 ) -> impl IntoElement + use<> {
@@ -1318,58 +1319,34 @@ fn render_compare_view(
                     label: &'static str,
                     target: DiffMode,
                     cx: &mut Context<super::app::CurlForgeApp>| {
-        let active = ui.diff_mode == target;
-        div()
-            .id(id)
-            .px(px(7.0))
-            .py(px(2.0))
-            .rounded(px(4.0))
-            .cursor_pointer()
-            .text_xs()
-            .bg(if active {
-                colors.active_row
-            } else {
-                hsla(0.0, 0.0, 0.0, 0.0)
-            })
-            .text_color(if active {
-                colors.text_primary
-            } else {
-                colors.text_muted
-            })
-            .on_click(cx.listener(move |this, _, _, cx| {
+        segmented_tab_d(id, label, ui.diff_mode == target, colors, dm).on_click(cx.listener(
+            move |this, _, _, cx| {
                 this.set_diff_mode(target, cx);
-            }))
-            .child(label)
+            },
+        ))
     };
 
     let content: gpui_kit::AnyElement = if ui.diff_loading {
-        div()
-            .flex_1()
-            .flex()
-            .items_center()
-            .justify_center()
-            .text_xs()
-            .text_color(colors.text_muted)
-            .child("Computing diff in background…")
-            .into_any_element()
+        loading_state(
+            "Computing diff…",
+            "Comparing selected runs in the background.",
+            colors,
+        )
+        .into_any_element()
     } else if let Some(err) = &ui.diff_error {
         div()
             .flex_1()
-            .p(px(14.0))
+            .p(px(dm.pad_lg))
             .flex()
             .flex_col()
-            .gap(px(8.0))
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(colors.warning)
-                    .child(err.clone()),
-            )
+            .items_start()
+            .gap(px(dm.gap_md))
+            .child(warning_banner(err.clone(), colors))
             .when(ui.diff_mode == DiffMode::Json, |el| {
                 el.child(
                     Button::new("diff-fallback-text")
                         .secondary()
-                        .xsmall()
+                        .h(px(dm.btn_h))
                         .label("Switch to Text Diff")
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.set_diff_mode(DiffMode::Text, cx);
@@ -1379,8 +1356,8 @@ fn render_compare_view(
             .into_any_element()
     } else {
         match ui.diff_mode {
-            DiffMode::Text => render_text_diff_body(colors, ui),
-            DiffMode::Json => render_json_diff_body(colors, ui),
+            DiffMode::Text => render_text_diff_body(colors, dm, editor_font_size, ui),
+            DiffMode::Json => render_json_diff_body(colors, dm, ui),
         }
     };
 
@@ -1391,26 +1368,26 @@ fn render_compare_view(
         .flex_col()
         .child(
             div()
-                .h(px(Metrics::FILTER_BAR_H))
+                .h(px(dm.filter_bar_h))
                 .flex_none()
-                .px(px(Metrics::SPACE_3))
+                .px(px(dm.pad_md))
                 .bg(colors.sidebar_bg)
                 .border_b_1()
                 .border_color(colors.separator)
                 .flex()
                 .items_center()
                 .justify_between()
-                .gap(px(Metrics::SPACE_2))
+                .gap(px(dm.gap_md))
                 .child(
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(Metrics::SPACE_2))
+                        .gap(px(dm.gap_md))
                         .min_w_0()
                         .child(
                             Button::new("diff-back-btn")
                                 .secondary()
-                                .h(px(Metrics::CONTROL_H))
+                                .h(px(dm.btn_h))
                                 .icon(LucideIcon::ArrowLeft)
                                 .label("Back to history")
                                 .tooltip("Return to execution history list (Esc)")
@@ -1424,7 +1401,7 @@ fn render_compare_view(
                             el.child(
                                 Button::new("diff-fmt-toggle")
                                     .secondary()
-                                    .h(px(Metrics::CONTROL_H))
+                                    .h(px(dm.btn_h))
                                     .label(if ui.diff_formatted {
                                         "Formatted"
                                     } else {
@@ -1441,17 +1418,17 @@ fn render_compare_view(
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(Metrics::SPACE_2))
+                        .gap(px(dm.gap_md))
                         .min_w_0()
                         .child(
                             div()
                                 .truncate()
-                                .text_size(px(Metrics::FONT_CAPTION))
+                                .text_size(px(dm.font_caption))
                                 .text_color(colors.text_secondary)
                                 .child(pair_label),
                         )
                         .child(
-                            icon_button("diff-copy-btn", IconName::Copy, "Copy unified diff")
+                            icon_button_d("diff-copy-btn", IconName::Copy, "Copy unified diff", dm)
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.copy_active_diff(cx);
                                 })),
@@ -1461,20 +1438,28 @@ fn render_compare_view(
         .child(div().flex_1().min_h_0().overflow_hidden().child(content))
 }
 
-fn render_text_diff_body(colors: &SurfaceColors, ui: &HistoryUiState) -> gpui_kit::AnyElement {
+fn render_text_diff_body(
+    colors: &SurfaceColors,
+    dm: &DensityMetrics,
+    editor_font_size: f32,
+    ui: &HistoryUiState,
+) -> gpui_kit::AnyElement {
     let Some(result) = &ui.diff_text_result else {
         return div().into_any_element();
     };
     if result.is_identical {
-        return div()
-            .p(px(16.0))
-            .text_xs()
-            .text_color(colors.text_secondary)
-            .child("The two responses are identical.")
-            .into_any_element();
+        return empty_state(
+            LucideIcon::Check,
+            "Responses are identical",
+            "No text differences were found between these two runs.",
+            colors,
+        )
+        .into_any_element();
     }
     let lines = result.lines.clone();
     let colors_copy = *colors;
+    let dm_copy = *dm;
+    let row_h = dm_copy.diff_row_h.max((editor_font_size * 1.6).round());
     let header_summary = format!(
         "+{} added   -{} removed{}",
         result.added_count,
@@ -1488,28 +1473,22 @@ fn render_text_diff_body(colors: &SurfaceColors, ui: &HistoryUiState) -> gpui_ki
 
     div()
         .size_full()
+        .bg(colors.editor_bg)
         .flex()
         .flex_col()
         .child(
             div()
-                .px(px(10.0))
-                .py(px(4.0))
+                .px(px(dm.pad_md))
+                .py(px(Metrics::SPACE_1))
+                .bg(colors.panel_header_bg)
                 .border_b_1()
-                .border_color(colors.border)
-                .text_xs()
+                .border_color(colors.separator)
+                .text_size(px(dm.font_caption))
                 .text_color(colors.text_secondary)
                 .child(header_summary),
         )
         .when_some(result.warning.clone(), |el, w| {
-            el.child(
-                div()
-                    .px(px(10.0))
-                    .py(px(4.0))
-                    .bg(rgb(0x2a2314))
-                    .text_xs()
-                    .text_color(colors.warning)
-                    .child(w),
-            )
+            el.child(warning_banner(w, colors))
         })
         .child(
             div().flex_1().min_h_0().overflow_hidden().child(
@@ -1519,7 +1498,7 @@ fn render_text_diff_body(colors: &SurfaceColors, ui: &HistoryUiState) -> gpui_ki
                             let line = &lines[ix];
                             let (bg, prefix, fg) = match line.tag {
                                 TextDiffTag::Equal => {
-                                    (hsla(0.0, 0.0, 0.0, 0.0), " ", colors_copy.text_secondary)
+                                    (transparent(), " ", colors_copy.text_secondary)
                                 }
                                 TextDiffTag::Removed => {
                                     (colors_copy.diff_removed_bg, "-", colors_copy.text_primary)
@@ -1532,19 +1511,19 @@ fn render_text_diff_body(colors: &SurfaceColors, ui: &HistoryUiState) -> gpui_ki
                             let new_ln = line.new_line.map_or_else(String::new, |n| n.to_string());
                             div()
                                 .id(("tdiff-row", ix))
-                                .h(px(Metrics::DIFF_ROW_H))
-                                .px(px(Metrics::SPACE_2))
+                                .h(px(row_h))
+                                .px(px(dm_copy.pad_sm))
                                 .bg(bg)
                                 .flex()
                                 .items_center()
-                                .gap(px(Metrics::SPACE_2))
-                                .text_size(px(Metrics::FONT_SECONDARY))
+                                .gap(px(dm_copy.gap_md))
+                                .text_size(px(editor_font_size))
                                 .child(
                                     div()
                                         .w(px(38.0))
                                         .flex_none()
                                         .text_right()
-                                        .text_color(colors_copy.text_muted)
+                                        .text_color(colors_copy.editor_line_number)
                                         .child(old_ln),
                                 )
                                 .child(
@@ -1552,7 +1531,7 @@ fn render_text_diff_body(colors: &SurfaceColors, ui: &HistoryUiState) -> gpui_ki
                                         .w(px(38.0))
                                         .flex_none()
                                         .text_right()
-                                        .text_color(colors_copy.text_muted)
+                                        .text_color(colors_copy.editor_line_number)
                                         .child(new_ln),
                                 )
                                 .child(
@@ -1581,20 +1560,26 @@ fn render_text_diff_body(colors: &SurfaceColors, ui: &HistoryUiState) -> gpui_ki
         .into_any_element()
 }
 
-fn render_json_diff_body(colors: &SurfaceColors, ui: &HistoryUiState) -> gpui_kit::AnyElement {
+fn render_json_diff_body(
+    colors: &SurfaceColors,
+    dm: &DensityMetrics,
+    ui: &HistoryUiState,
+) -> gpui_kit::AnyElement {
     let Some(result) = &ui.diff_json_result else {
         return div().into_any_element();
     };
     if result.is_identical {
-        return div()
-            .p(px(16.0))
-            .text_xs()
-            .text_color(colors.text_secondary)
-            .child("The two JSON documents are structurally identical.")
-            .into_any_element();
+        return empty_state(
+            LucideIcon::Check,
+            "JSON documents match",
+            "The two JSON responses are structurally identical.",
+            colors,
+        )
+        .into_any_element();
     }
     let entries = result.entries.clone();
     let colors_copy = *colors;
+    let dm_copy = *dm;
     let summary = format!(
         "{} changed   +{} added   -{} removed",
         result.changed_count, result.added_count, result.removed_count
@@ -1602,15 +1587,16 @@ fn render_json_diff_body(colors: &SurfaceColors, ui: &HistoryUiState) -> gpui_ki
 
     div()
         .size_full()
+        .bg(colors.editor_bg)
         .flex()
         .flex_col()
         .child(
             div()
-                .px(px(10.0))
-                .py(px(4.0))
+                .px(px(dm.pad_md))
+                .py(px(Metrics::SPACE_1))
                 .border_b_1()
-                .border_color(colors.border)
-                .text_xs()
+                .border_color(colors.separator)
+                .text_size(px(dm.font_caption))
                 .text_color(colors.text_secondary)
                 .child(summary),
         )
@@ -1618,14 +1604,14 @@ fn render_json_diff_body(colors: &SurfaceColors, ui: &HistoryUiState) -> gpui_ki
             div()
                 .h(px(30.0))
                 .flex_none()
-                .px(px(Metrics::SPACE_3))
+                .px(px(dm.pad_md))
                 .bg(colors.panel_header_bg)
                 .border_b_1()
                 .border_color(colors.separator)
                 .flex()
                 .items_center()
-                .gap(px(Metrics::SPACE_2))
-                .text_size(px(Metrics::FONT_CAPTION))
+                .gap(px(dm.gap_md))
+                .text_size(px(dm.font_caption))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(colors.text_secondary)
                 .child(div().flex_1().min_w_0().child("Field path"))
@@ -1641,7 +1627,9 @@ fn render_json_diff_body(colors: &SurfaceColors, ui: &HistoryUiState) -> gpui_ki
                     entries.len(),
                     move |range, _window, _cx| {
                         range
-                            .map(|ix| render_json_diff_row(ix, &entries[ix], &colors_copy))
+                            .map(|ix| {
+                                render_json_diff_row(ix, &entries[ix], &colors_copy, &dm_copy)
+                            })
                             .collect()
                     },
                 )
@@ -1656,6 +1644,7 @@ fn render_json_diff_row(
     ix: usize,
     entry: &JsonDiffEntry,
     colors: &SurfaceColors,
+    dm: &DensityMetrics,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
     // Цвета отражают только тип/направление изменения без оценки «хорошо/плохо»,
     // а символы (`+`, `-`, `~`, `⇄`) гарантируют различимость без цвета.
@@ -1675,7 +1664,7 @@ fn render_json_diff_row(
             colors.text_secondary,
         ),
         JsonDiffKind::Changed => (
-            hsla(0.0, 0.0, 0.0, 0.0),
+            transparent(),
             "~",
             "—".to_string(),
             "~ Changed".to_string(),
@@ -1685,7 +1674,7 @@ fn render_json_diff_row(
             before_type,
             after_type,
         } => (
-            hsla(0.0, 0.0, 0.0, 0.0),
+            transparent(),
             "⇄",
             "—".to_string(),
             format!("{before_type} → {after_type}"),
@@ -1707,7 +1696,7 @@ fn render_json_diff_row(
                 None => "~",
             };
             (
-                hsla(0.0, 0.0, 0.0, 0.0),
+                transparent(),
                 sym,
                 delta.clone().unwrap_or_else(|| "—".to_string()),
                 percent.clone().unwrap_or_else(|| "—".to_string()),
@@ -1718,15 +1707,15 @@ fn render_json_diff_row(
 
     div()
         .id(("jdiff-row", ix))
-        .h(px(Metrics::JSON_DIFF_ROW_H))
-        .px(px(Metrics::SPACE_3))
+        .h(px(dm.json_diff_row_h))
+        .px(px(dm.pad_md))
         .bg(row_bg)
         .border_b_1()
         .border_color(colors.separator)
         .flex()
         .items_center()
-        .gap(px(Metrics::SPACE_2))
-        .text_size(px(Metrics::FONT_SECONDARY))
+        .gap(px(dm.gap_md))
+        .text_size(px(dm.font_secondary))
         .child(
             div()
                 .flex_1()

@@ -4,7 +4,7 @@ A lightweight native desktop application for Linux (Wayland-first) built with **
 
 ## Status
 
-**Stage 5.7 (current):** Hardened external adapter system (`src/model/adapter_protocol.rs`, `src/model/adapter_runner.rs`, `src/model/adapter_manager.rs`, `src/ui/adapters_view.rs`, `src/ui/import_modal.rs`), built on top of Stage 1–5: full-lifecycle process timeout/cancellation across I/O drain, symlink/special-file rejection on install, app-owned async import saves surviving dialog close, early secret redaction across diagnostics, unified Graphite Dark design system (`src/ui/theme.rs`, `docs/design-system.md`), layered `Escape` & `focus_trap`, Quick Search (`Ctrl+P`), Command Palette (`Ctrl+Shift+P`), tabbed Settings (`Ctrl+,`), and History/Diff views.
+**Stage 6 (current):** Complete UI/UX refinement & 13-theme system (`src/ui/theme.rs`, `src/ui/themes.rs`, `docs/design-system.md`, `docs/themes.md`, `docs/ui-ux-audit.md`), built on top of Stage 1–5: semantic light/dark theming covering UI + code editors + gutters + highlighters + diffs, native Wayland `System` appearance tracking, `Compact` / `Comfortable` / `Spacious` interface density, independent `11–22 px` editor font size, responsive dialog categories, SQLite schema v3 backward-compatible migration, missing-icon fixes (`Download`, `Puzzle`, `Monitor`), and hardened external adapter system.
 
 See [docs/adapter-protocol.md](docs/adapter-protocol.md) for the adapter specification and [`examples/adapters/kv-example/`](examples/adapters/kv-example/) for a minimal runnable example.
 
@@ -66,7 +66,7 @@ CurlForge follows the XDG Base Directory Specification:
 - `$XDG_DATA_HOME/curlforge/adapters/<id>/` (installed external adapters, directory mode `0700`)
 
 The data directory is created with mode `0700`, and the SQLite database file (plus `-wal`/`-shm` sidecars) and history body files are restricted to mode `0600`.
-Database schema uses versioned sequential migrations inside transactions (`PRAGMA user_version = 2` + `schema_migrations`).
+Database schema uses versioned sequential migrations inside transactions (`PRAGMA user_version = 3` + `schema_migrations`).
 If a database has a newer schema version or is corrupted, CurlForge shows an error and **never** deletes the existing file automatically.
 
 ### History Retention, Privacy & Pruning
@@ -111,7 +111,7 @@ If a database has a newer schema version or is corrupted, CurlForge shows an err
 | `Shift+F10` | Open contextual command actions |
 | `Ctrl+,` | Open Settings (`Appearance`, `Keyboard shortcuts`, `History & Storage`, `About`) |
 
-See [docs/design-system.md](docs/design-system.md) for the UI token, sizing, and focus-management specification.
+See [docs/design-system.md](docs/design-system.md) for the UI token, sizing, density, and focus-management specification, and [docs/themes.md](docs/themes.md) for the 13 built-in themes and attribution.
 
 ## Dependencies
 

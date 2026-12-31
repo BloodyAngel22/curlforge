@@ -15,6 +15,7 @@ pub mod response_view;
 pub mod settings_view;
 pub mod sidebar;
 pub mod theme;
+pub mod themes;
 pub mod variables_panel;
 
 pub use app::CurlForgeApp;
