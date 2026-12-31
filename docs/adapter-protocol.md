@@ -62,7 +62,7 @@ CurlForge never executes an adapter to read or validate its manifest.
   "protocol_version": 1,
   "input": {
     "format": "text",
-    "content": "method=GET\nurl=https://example.com/api\nfeed_id=12345"
+    "content": "method=GET\nurl=https://example.com/api\nitem_id=12345"
   }
 }
 ```
@@ -77,10 +77,10 @@ CurlForge passes `content` as an unmodified string and does not parse it as JSON
   "status": "success",
   "request": {
     "name": "Example request",
-    "curl": "curl -G 'https://example.com/api' --data-urlencode 'feed_id={{feed_id}}'",
+    "curl": "curl -G 'https://example.com/api' --data-urlencode 'item_id={{item_id}}'",
     "variables": [
       {
-        "name": "feed_id",
+        "name": "item_id",
         "type": "number",
         "value": "12345"
       }
@@ -141,9 +141,13 @@ Adapters are **trusted local programs**, not sandboxed. When executed, an adapte
 - **Install:** Command Palette (`Ctrl+Shift+P`) → `Manage adapters` → `Install adapter` (select an unpacked folder or `adapter.json`). Copies only regular files and directories atomically through a staging directory; rejects **all** symbolic links (self, parent, cyclic, internal, external) and special files (FIFO, socket, device); rejects overlapping source/managed/staging directories; asks before replacing an existing version and keeps the previous working version if replacement fails.
 - **Remove:** Deletes only the adapter's managed directory. Previously imported requests are independent CurlForge entities and keep working with their variables, profiles, secrets, and history.
 
-## Minimal Example
+## Runnable Examples
 
-See [`examples/adapters/kv-example/`](../examples/adapters/kv-example/) for a complete runnable Python example converting `key=value` text into a cURL template.
+- **Python JSON adapter (stdlib only):** [`examples/adapters/python/`](../examples/adapters/python/)
+- **Go JSON adapter (stdlib only):** [`examples/adapters/go/`](../examples/adapters/go/)
+- **Minimal Python key=value adapter:** [`examples/adapters/kv-example/`](../examples/adapters/kv-example/)
+
+For a step-by-step tutorial, see [adapter-development.md](adapter-development.md).
 
 To verify compatibility:
 

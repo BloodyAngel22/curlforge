@@ -62,7 +62,7 @@ fn imports_requests_with_plain_empty_and_secret_variables_and_persists_across_re
         "Report".to_string(),
         &AdapterConversion {
             name: "Report".to_string(),
-            curl: "curl -G 'https://example.com/stats' -H 'Authorization: Bearer {{api_token}}' --data-urlencode 'id={{feed_id}}' --data-urlencode 'from={{date_from}}' --data-urlencode 'note={{note}}'".to_string(),
+            curl: "curl -G 'https://example.com/stats' -H 'Authorization: Bearer {{api_token}}' --data-urlencode 'id={{item_id}}' --data-urlencode 'from={{date_from}}' --data-urlencode 'note={{note}}'".to_string(),
             variables: vec![
                 AdapterVariableSpec {
                     name: "api_token".to_string(),
@@ -70,7 +70,7 @@ fn imports_requests_with_plain_empty_and_secret_variables_and_persists_across_re
                     value: Some(VariableValue::new("super_secret_token_999")),
                 },
                 AdapterVariableSpec {
-                    name: "feed_id".to_string(),
+                    name: "item_id".to_string(),
                     var_type: VariableType::Number,
                     value: Some(VariableValue::new("12345")),
                 },
@@ -140,7 +140,7 @@ fn imports_requests_with_plain_empty_and_secret_variables_and_persists_across_re
         Some("super_secret_token_999")
     );
     assert_eq!(
-        loaded.value("feed_id").map(VariableValue::as_str),
+        loaded.value("item_id").map(VariableValue::as_str),
         Some("12345")
     );
     assert_eq!(
@@ -261,8 +261,8 @@ print(json.dumps({
     "status": "success",
     "request": {
         "name": "KV Request",
-        "curl": f"curl -G '{kv['url']}' --data-urlencode 'feed_id={{{{feed_id}}}}'",
-        "variables": [{"name": "feed_id", "type": "number", "value": kv.get("feed_id")}]
+        "curl": f"curl -G '{kv['url']}' --data-urlencode 'item_id={{{{item_id}}}}'",
+        "variables": [{"name": "item_id", "type": "number", "value": kv.get("item_id")}]
     },
     "warnings": []
 }))
@@ -277,7 +277,7 @@ print(json.dumps({
         installed.manifest.as_ref().unwrap(),
         &AdapterInput::new(
             "text",
-            format!("method=GET\nurl=http://{addr}/api\nfeed_id=12345"),
+            format!("method=GET\nurl=http://{addr}/api\nitem_id=12345"),
         ),
         AdapterLimits::default(),
         &AdapterCancellationHandle::new(),
@@ -302,7 +302,7 @@ print(json.dumps({
 
     let received = server.join().expect("server thread");
     assert!(
-        received.contains("GET /api?feed_id=12345 HTTP/1.1"),
+        received.contains("GET /api?item_id=12345 HTTP/1.1"),
         "got: {received}"
     );
 
@@ -349,7 +349,7 @@ fn installs_python_example_adapter_and_verifies_full_lifecycle() {
         rediscovered[0].manifest.as_ref().unwrap(),
         &AdapterInput::new(
             "text",
-            format!("method=GET\nurl=http://{addr}/check\nfeed_id=777"),
+            format!("method=GET\nurl=http://{addr}/check\nitem_id=777"),
         ),
         AdapterLimits::default(),
         &AdapterCancellationHandle::new(),
@@ -383,7 +383,7 @@ fn installs_python_example_adapter_and_verifies_full_lifecycle() {
     assert_eq!(resp.status_code, 200);
     let raw_req = server.join().expect("server");
     assert!(
-        raw_req.contains("GET /check?feed_id=777 HTTP/1.1"),
+        raw_req.contains("GET /check?item_id=777 HTTP/1.1"),
         "got: {raw_req}"
     );
 
@@ -394,22 +394,22 @@ fn installs_python_example_adapter_and_verifies_full_lifecycle() {
 fn imports_five_empty_variables_formats_curl_and_matches_http_semantics() {
     use super::curl_parser::format_curl_command;
 
-    let raw_curl = r#"curl -X POST -H 'X-ASG-AUTH-EMAIL: {{traforamaEmail}}' -H 'X-ASG-AUTH-TOKEN: {{traforamaToken}}' -H 'Content-Type: application/json' -H 'Accept: application/json' --data-raw '{"ad_types":6,"period":"{{dateFrom}} - {{dateTo}}","group_by":"feed","conversion_types":[101],"feeds_ids":[{{traforamaInvideoFeedId}}]}' --url 'https://example.com/api/v2/report'"#;
+    let raw_curl = r#"curl -X POST -H 'X-AUTH-EMAIL: {{exampleProviderEmail}}' -H 'X-AUTH-TOKEN: {{exampleProviderToken}}' -H 'Content-Type: application/json' -H 'Accept: application/json' --data-raw '{"report_type":6,"period":"{{dateFrom}} - {{dateTo}}","group_by":"day","event_types":[101],"item_ids":[{{exampleReportItemId}}]}' --url 'https://example.com/api/v2/report'"#;
     let formatted_curl = format_curl_command(raw_curl).expect("format curl");
     assert!(formatted_curl.contains(" \\\n  -X POST"));
-    assert!(formatted_curl.contains("[{{traforamaInvideoFeedId}}]"));
+    assert!(formatted_curl.contains("[{{exampleReportItemId}}]"));
 
     let conv = AdapterConversion {
-        name: "traforama flow 123".to_string(),
+        name: "example report 123".to_string(),
         curl: formatted_curl.clone(),
         variables: vec![
             AdapterVariableSpec {
-                name: "traforamaToken".to_string(),
+                name: "exampleProviderToken".to_string(),
                 var_type: VariableType::Secret,
                 value: None,
             },
             AdapterVariableSpec {
-                name: "traforamaEmail".to_string(),
+                name: "exampleProviderEmail".to_string(),
                 var_type: VariableType::Secret,
                 value: None,
             },
@@ -424,7 +424,7 @@ fn imports_five_empty_variables_formats_curl_and_matches_http_semantics() {
                 value: None,
             },
             AdapterVariableSpec {
-                name: "traforamaInvideoFeedId".to_string(),
+                name: "exampleReportItemId".to_string(),
                 var_type: VariableType::Number,
                 value: None,
             },
@@ -444,11 +444,11 @@ fn imports_five_empty_variables_formats_curl_and_matches_http_semantics() {
         5,
         "all 5 empty vars must appear immediately"
     );
-    assert!(immediate.contains(&("traforamaToken", VariableType::Secret, "")));
-    assert!(immediate.contains(&("traforamaEmail", VariableType::Secret, "")));
+    assert!(immediate.contains(&("exampleProviderToken", VariableType::Secret, "")));
+    assert!(immediate.contains(&("exampleProviderEmail", VariableType::Secret, "")));
     assert!(immediate.contains(&("dateFrom", VariableType::Date, "")));
     assert!(immediate.contains(&("dateTo", VariableType::Date, "")));
-    assert!(immediate.contains(&("traforamaInvideoFeedId", VariableType::Number, "")));
+    assert!(immediate.contains(&("exampleReportItemId", VariableType::Number, "")));
 
     // 2. Сохраняем в SQLite и загружаем заново: все 5 определений и форматированный шаблон на месте.
     let secrets = Arc::new(MockSecretBackend::available());
@@ -495,13 +495,13 @@ fn imports_five_empty_variables_formats_curl_and_matches_http_semantics() {
         },
     );
     for m in [&mut raw_req_model, &mut fmt_req_model] {
-        m.set_variable_value("traforamaEmail", "u@example.test")
+        m.set_variable_value("exampleProviderEmail", "developer@example.com")
             .unwrap();
-        m.set_variable_value("traforamaToken", "tok-59").unwrap();
+        m.set_variable_value("exampleProviderToken", "tok-59")
+            .unwrap();
         m.set_variable_value("dateFrom", "2026-12-10").unwrap();
         m.set_variable_value("dateTo", "2026-12-11").unwrap();
-        m.set_variable_value("traforamaInvideoFeedId", "1958")
-            .unwrap();
+        m.set_variable_value("exampleReportItemId", "1958").unwrap();
         let prep = m.prepare_request().expect("prepare");
         let resp = execute_prepared_request(&prep, &CancellationHandle::new()).expect("execute");
         assert_eq!(resp.status_code, 200);
@@ -512,7 +512,7 @@ fn imports_five_empty_variables_formats_curl_and_matches_http_semantics() {
     for text in &captured {
         assert!(text.contains("POST /api/v2/report HTTP/1.1"), "got: {text}");
         assert!(
-            text.contains(r#""feeds_ids":[1958]"#),
+            text.contains(r#""item_ids":[1958]"#),
             "must stay numeric: {text}"
         );
         assert!(text.contains("2026-12-10 - 2026-12-11"), "got: {text}");

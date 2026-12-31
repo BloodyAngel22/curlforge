@@ -230,7 +230,6 @@ pub fn default_db_path() -> Result<PathBuf, StorageError> {
 #[derive(Clone)]
 pub struct RequestSavePayload {
     pub id: RequestId,
-    pub collection_id: Option<CollectionId>,
     pub name: String,
     pub template: String,
     pub definitions: Vec<VariableDefinition>,
@@ -243,7 +242,6 @@ impl RequestSavePayload {
     pub fn from_request(req: &RequestTemplate) -> Self {
         Self {
             id: req.id.clone(),
-            collection_id: req.collection_id.clone(),
             name: req.name.clone(),
             template: req.template.clone(),
             definitions: req.definitions().to_vec(),
@@ -1094,17 +1092,13 @@ impl SqliteStorage {
             }
 
             let tx = self.conn.transaction()?;
+            // Не перезаписываем `collection_id` из снимка редактирования: перемещением владеет только
+            // `move_request`, иначе отложенное автосохранение/flush может откатить асинхронный перенос.
             let updated = tx.execute(
                 "UPDATE requests
-                 SET collection_id = ?1, name = ?2, template = ?3, active_profile_id = NULL, updated_at = ?4
-                 WHERE id = ?5",
-                params![
-                    payload.collection_id.as_ref().map(CollectionId::as_str),
-                    payload.name,
-                    payload.template,
-                    now,
-                    payload.id.as_str(),
-                ],
+                 SET name = ?1, template = ?2, active_profile_id = NULL, updated_at = ?3
+                 WHERE id = ?4",
+                params![payload.name, payload.template, now, payload.id.as_str(),],
             )?;
             if updated == 0 {
                 return Err(StorageError::NotFound(format!("request {}", payload.id.0)));
@@ -1731,25 +1725,25 @@ mod tests {
         let db_path = dir.join("curlforge.sqlite3");
         let secrets = Arc::new(MockSecretBackend::available());
         let secret_default = "SUPER_SECRET_DEFAULT_TOKEN_XYZ_987";
-        let secret_banner = "SUPER_SECRET_BANNER_TOKEN_ABC_654";
+        let secret_staging = "SUPER_SECRET_STAGING_TOKEN_ABC_654";
 
         let req_id = RequestId::new();
-        let banner_pid;
+        let staging_pid;
         {
             let mut storage = SqliteStorage::open_at(&db_path, secrets.clone()).unwrap();
             let mut req = RequestTemplate::new(
                 req_id.clone(),
                 "Statistics",
-                "curl 'https://api.example.com' -H 'Authorization: Bearer {{token}}' -d 'feed={{feed_id}}'",
+                "curl 'https://api.example.com' -H 'Authorization: Bearer {{token}}' -d 'item={{item_id}}'",
             );
             req.define_variable("token", VariableType::Secret, secret_default)
                 .unwrap();
-            req.define_variable("feed_id", VariableType::Number, "100")
+            req.define_variable("item_id", VariableType::Number, "100")
                 .unwrap();
-            banner_pid = req.create_profile("Banner").unwrap();
-            req.select_profile(&banner_pid).unwrap();
-            req.set_variable_value("token", secret_banner).unwrap();
-            req.set_variable_value("feed_id", "200").unwrap();
+            staging_pid = req.create_profile("Staging").unwrap();
+            req.select_profile(&staging_pid).unwrap();
+            req.set_variable_value("token", secret_staging).unwrap();
+            req.set_variable_value("item_id", "200").unwrap();
 
             storage.create_request(&req).unwrap();
             let sync = storage
@@ -1763,7 +1757,7 @@ mod tests {
             for (plain, _sref) in storage.raw_profile_values() {
                 if let Some(p) = plain {
                     assert!(!p.contains(secret_default));
-                    assert!(!p.contains(secret_banner));
+                    assert!(!p.contains(secret_staging));
                 }
             }
         }
@@ -1772,15 +1766,15 @@ mod tests {
         let raw_bytes = fs::read(&db_path).unwrap();
         let raw_lossy = String::from_utf8_lossy(&raw_bytes);
         assert!(!raw_lossy.contains(secret_default));
-        assert!(!raw_lossy.contains(secret_banner));
+        assert!(!raw_lossy.contains(secret_staging));
 
-        // Reopen: active profile is Banner; Default secrets are NOT loaded lazily until switched.
+        // Reopen: active profile is Staging; Default secrets are NOT loaded lazily until switched.
         let reopened = SqliteStorage::open_at(&db_path, secrets.clone()).unwrap();
         let (mut loaded, warnings) = reopened.load_request(&req_id, false).unwrap();
         assert!(warnings.is_empty());
-        assert_eq!(loaded.active_profile().name, "Banner");
-        assert_eq!(loaded.value("token").unwrap().as_str(), secret_banner);
-        assert_eq!(loaded.value("feed_id").unwrap().as_str(), "200");
+        assert_eq!(loaded.active_profile().name, "Staging");
+        assert_eq!(loaded.value("token").unwrap().as_str(), secret_staging);
+        assert_eq!(loaded.value("item_id").unwrap().as_str(), "200");
 
         let default_pid = loaded
             .profiles()
@@ -1796,7 +1790,7 @@ mod tests {
         assert!(w.is_empty());
         loaded.select_profile(&default_pid).unwrap();
         assert_eq!(loaded.value("token").unwrap().as_str(), secret_default);
-        assert_eq!(loaded.value("feed_id").unwrap().as_str(), "100");
+        assert_eq!(loaded.value("item_id").unwrap().as_str(), "100");
 
         let _ = fs::remove_dir_all(&dir);
     }

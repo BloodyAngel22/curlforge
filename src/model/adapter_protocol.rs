@@ -39,7 +39,7 @@ pub const DEFAULT_ADAPTER_TIMEOUT: Duration = Duration::from_secs(10);
 /// Максимальная длина отображаемого сообщения об ошибке адаптера.
 const MAX_ERROR_MESSAGE_LEN: usize = 2048;
 
-/// Проверенный стабильный идентификатор адаптера (например `feed-stat-parser`).
+/// Проверенный стабильный идентификатор адаптера (например `json-report-adapter`).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct AdapterId(String);
 
@@ -914,7 +914,7 @@ mod tests {
 
     #[test]
     fn validates_adapter_ids() {
-        for ok in ["feed-stat-parser", "example", "a1_b.2-c", "0"] {
+        for ok in ["json-report-adapter", "example", "a1_b.2-c", "0"] {
             assert!(validate_adapter_id(ok).is_ok(), "expected ok: {ok}");
         }
         for bad in [
@@ -977,9 +977,9 @@ mod tests {
             "status": "success",
             "request": {
                 "name": "Example request",
-                "curl": "curl -G 'https://example.com/api' --data-urlencode 'id={{feed_id}}'",
+                "curl": "curl -G 'https://example.com/api' --data-urlencode 'id={{item_id}}'",
                 "variables": [
-                    { "name": "feed_id", "type": "number", "value": "12345" }
+                    { "name": "item_id", "type": "number", "value": "12345" }
                 ]
             },
             "warnings": ["Heads up"]
@@ -1119,16 +1119,16 @@ mod tests {
         let dbg = format!("{parsed_ok:?}");
         assert!(!dbg.contains("super_secret_tok"));
 
-        // Адаптер объявил `traforamaEmail` как `text`, но общий классификатор повышает до `secret`.
+        // Адаптер объявил `exampleProviderEmail` как `text`, но общий классификатор повышает до `secret`.
         // А явно объявленный `secret` (`customField`) никогда не понижается до `text`.
         let promote_and_keep = r#"{
             "protocol_version": 1,
             "status": "success",
             "request": {
                 "name": "Classify",
-                "curl": "curl -H 'X-Email: {{traforamaEmail}}' -H 'X-C: {{customField}}' 'https://example.com/'",
+                "curl": "curl -H 'X-Email: {{exampleProviderEmail}}' -H 'X-C: {{customField}}' 'https://example.com/'",
                 "variables": [
-                    { "name": "traforamaEmail", "type": "text" },
+                    { "name": "exampleProviderEmail", "type": "text" },
                     { "name": "customField", "type": "secret" }
                 ]
             }

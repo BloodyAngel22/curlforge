@@ -958,10 +958,10 @@ curl -sSL -G 'https://api.example.com/search' \
 
     #[test]
     fn formats_command_preserving_order_variables_and_semantics() {
-        let one_line = "curl -sS -G 'https://api.example.com/stats' -H 'Authorization: Bearer {{token}}' -H 'X-Dup: 1' -H 'X-Dup: 2' --data-urlencode 'feed={{feed_id}}'";
+        let one_line = "curl -sS -G 'https://api.example.com/stats' -H 'Authorization: Bearer {{token}}' -H 'X-Dup: 1' -H 'X-Dup: 2' --data-urlencode 'item={{item_id}}'";
         let formatted = format_curl_command(one_line).expect("format should succeed");
         assert!(formatted.contains("\\\n  -H 'Authorization: Bearer {{token}}'"));
-        assert!(formatted.contains("\\\n  --data-urlencode 'feed={{feed_id}}'"));
+        assert!(formatted.contains("\\\n  --data-urlencode 'item={{item_id}}'"));
 
         let before = parse_curl_template(one_line).unwrap();
         let after = parse_curl_template(&formatted).unwrap();

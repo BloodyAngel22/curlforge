@@ -2,6 +2,12 @@
 name = "curlforge"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.95"
+description = "A native cURL workspace for Linux"
+license = "MIT"
+repository = "https://github.com/BloodyAngel22/curlforge"
+keywords = ["curl", "http", "api", "linux", "wayland"]
+categories = ["command-line-utilities", "development-tools", "network-programming"]
 
 [dependencies]
 gpui-kit = { version = "1.2.0", default-features = false, features = ["gpui-pre", "component", "assets", "web-threads"] }

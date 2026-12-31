@@ -1,0 +1,17 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=CurlForge
+GenericName=cURL Workspace
+GenericName[ru]=Рабочее пространство cURL
+Comment=Native cURL workspace for editing commands, managing variable profiles, and comparing HTTP responses
+Comment[ru]=Нативное рабочее пространство cURL для редактирования команд, профилей переменных и сравнения HTTP-ответов
+Exec=curlforge
+TryExec=curlforge
+Icon=io.github.bloodyangel22.curlforge
+Terminal=false
+Categories=Development;WebDevelopment;
+Keywords=curl;http;api;request;rest;json;xml;diff;wayland;
+Keywords[ru]=curl;http;api;запрос;rest;json;xml;сравнение;wayland;
+StartupWMClass=io.github.bloodyangel22.curlforge
+StartupNotify=true

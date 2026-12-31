@@ -1,0 +1,72 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.bloodyangel22.curlforge</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+
+  <name>CurlForge</name>
+  <summary>A native cURL workspace for Linux</summary>
+  <summary xml:lang="ru">Нативное рабочее пространство cURL для Linux</summary>
+
+  <developer id="io.github.bloodyangel22">
+    <name>Maxim</name>
+  </developer>
+
+  <description>
+    <p>
+      CurlForge is a native Linux desktop workspace built with Rust, GPUI, and GPUI Kit
+      for working directly with cURL commands. Paste an existing command, format it cleanly,
+      extract reusable variables and profiles, store secrets in your system keyring, run
+      HTTP requests safely through the system curl binary, inspect responses, and compare
+      runs over time.
+    </p>
+    <p xml:lang="ru">
+      CurlForge — нативное десктопное приложение для Linux на базе Rust, GPUI и GPUI Kit
+      для прямой работы с командами cURL. Вставляйте готовые команды, форматируйте их,
+      выделяйте переиспользуемые переменные и профили, храните секреты в системном keyring,
+      выполняйте HTTP-запросы через системный curl, анализируйте ответы и сравнивайте
+      результаты выполнения.
+    </p>
+    <ul>
+      <li>Template and Resolved cURL views backed by a single validated request pipeline</li>
+      <li>Typed variables (text, number, date, secret) and per-request profiles</li>
+      <li>System keyring integration via Freedesktop Secret Service (KWallet / GNOME Keyring)</li>
+      <li>Persistent local execution history with Text Diff and exact decimal JSON Diff</li>
+      <li>Domain-agnostic external adapters (Protocol v1 JSON over stdin/stdout)</li>
+      <li>13 built-in dark and light themes with Wayland system appearance tracking</li>
+    </ul>
+  </description>
+
+  <launchable type="desktop-id">io.github.bloodyangel22.curlforge.desktop</launchable>
+
+  <provides>
+    <binary>curlforge</binary>
+  </provides>
+
+  <url type="homepage">https://github.com/BloodyAngel22/curlforge</url>
+  <url type="bugtracker">https://github.com/BloodyAngel22/curlforge/issues</url>
+  <url type="vcs-browser">https://github.com/BloodyAngel22/curlforge</url>
+
+  <categories>
+    <category>Development</category>
+  </categories>
+
+  <keywords>
+    <keyword>curl</keyword>
+    <keyword>http</keyword>
+    <keyword>api</keyword>
+    <keyword>json</keyword>
+    <keyword>diff</keyword>
+    <keyword>wayland</keyword>
+  </keywords>
+
+  <content_rating type="oars-1.1" />
+
+  <releases>
+    <release version="0.1.0" type="stable" date="2026-12-31">
+      <description>
+        <p>Initial public release of CurlForge.</p>
+      </description>
+    </release>
+  </releases>
+</component>

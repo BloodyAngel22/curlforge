@@ -1,0 +1,35 @@
+# Optional manual release build environment targeting Ubuntu 24.04 LTS (glibc 2.39).
+# Not used by CI/CD and not required to build CurlForge from source on your host.
+#
+# Usage:
+#   podman build -t curlforge-builder:ubuntu24 -f packaging/linux/Dockerfile.ubuntu24 .
+#   podman run --rm -v "$PWD:/work:Z" -w /work curlforge-builder:ubuntu24 ./scripts/build-release.sh
+
+FROM docker.io/library/ubuntu:24.04
+
+ARG RUST_VERSION=1.100.1
+ENV DEBIAN_FRONTEND=noninteractive \
+    RUSTUP_HOME=/opt/rustup \
+    CARGO_HOME=/opt/cargo \
+    PATH="/opt/cargo/bin:${PATH}"
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      build-essential \
+      ca-certificates \
+      cmake \
+      curl \
+      libfontconfig1-dev \
+      libfreetype-dev \
+      libwayland-dev \
+      libxkbcommon-dev \
+      libvulkan-dev \
+      pkg-config \
+      tar \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+      | sh -s -- -y --no-modify-path --profile minimal --default-toolchain "${RUST_VERSION}" \
+    && rustc --version \
+    && cargo --version
+
+WORKDIR /work

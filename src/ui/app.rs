@@ -24,7 +24,7 @@ use gpui_kit::{
             ResizablePanelEvent, ResizableState, h_resizable, resizable_panel, v_resizable,
         },
     },
-    div,
+    div, img,
     prelude::FluentBuilder,
     px,
 };
@@ -258,6 +258,9 @@ pub struct CurlForgeApp {
     search_query: String,
     tree_scroll_handle: UniformListScrollHandle,
     pub(super) tree_drag: super::sidebar::TreeDragUiState,
+    pending_request_moves: HashMap<RequestId, (u64, Option<CollectionId>)>,
+    pending_collection_moves: HashMap<CollectionId, (u64, Option<CollectionId>)>,
+    next_move_seq: u64,
 
     pub(super) view_mode: WorkspaceViewMode,
     main_split_state: Entity<ResizableState>,
@@ -608,6 +611,9 @@ impl CurlForgeApp {
             secret_status,
             save_state: initial_save_state,
             pending_saves: HashMap::new(),
+            pending_request_moves: HashMap::new(),
+            pending_collection_moves: HashMap::new(),
+            next_move_seq: 0,
             deleted_request_ids: HashSet::new(),
             in_flight_import_saves: HashSet::new(),
             import_modal_seq: 0,
@@ -1530,6 +1536,10 @@ impl CurlForgeApp {
     }
 
     /// Перемещает запрос в другую коллекцию или в корень (`None`).
+    /// Асинхронно перемещает запрос в указанную коллекцию (или в корень) без блокировки UI-потока.
+    ///
+    /// Состояние дерева обновляется только после фактического подтверждения SQLite.
+    /// Монотонный номер операции не даёт запоздавшему промежуточному ответу откатить более новый перенос.
     pub(super) fn move_request(
         &mut self,
         id: RequestId,
@@ -1542,50 +1552,116 @@ impl CurlForgeApp {
             return;
         }
         let current_col = self
-            .store
-            .requests_meta()
-            .iter()
-            .find(|r| r.id == id)
-            .and_then(|r| r.collection_id.clone())
-            .or_else(|| {
+            .pending_request_moves
+            .get(&id)
+            .map(|(_, pending)| pending.clone())
+            .unwrap_or_else(|| {
                 self.store
-                    .active_request()
-                    .filter(|r| r.id == id)
+                    .requests_meta()
+                    .iter()
+                    .find(|r| r.id == id)
                     .and_then(|r| r.collection_id.clone())
+                    .or_else(|| {
+                        self.store
+                            .active_request()
+                            .filter(|r| r.id == id)
+                            .and_then(|r| r.collection_id.clone())
+                    })
             });
         if current_col == target_col {
             return;
         }
         if let Some(worker) = &self.storage {
+            self.next_move_seq = self.next_move_seq.wrapping_add(1);
+            let seq = self.next_move_seq;
+            self.pending_request_moves
+                .insert(id.clone(), (seq, target_col.clone()));
             let rx = worker.move_request(id.clone(), target_col.clone());
-            match rx.recv_timeout(Duration::from_secs(3)) {
-                Ok(Ok(())) => {}
-                Ok(Err(err)) => {
-                    self.set_status(format!("Failed to move request: {err}"), cx);
-                    cx.notify();
-                    return;
+            let task = cx.spawn(async move |this, cx| {
+                loop {
+                    match rx.try_recv() {
+                        Ok(Ok(())) => {
+                            let _ = this.update(cx, |app, cx| {
+                                let is_latest = app
+                                    .pending_request_moves
+                                    .get(&id)
+                                    .is_some_and(|(cur_seq, _)| *cur_seq == seq);
+                                if is_latest {
+                                    app.pending_request_moves.remove(&id);
+                                    app.apply_moved_request(&id, target_col.clone(), cx);
+                                }
+                            });
+                            break;
+                        }
+                        Ok(Err(err)) => {
+                            let _ = this.update(cx, |app, cx| {
+                                if app
+                                    .pending_request_moves
+                                    .get(&id)
+                                    .is_some_and(|(cur_seq, _)| *cur_seq == seq)
+                                {
+                                    app.pending_request_moves.remove(&id);
+                                }
+                                app.set_status(format!("Failed to move request: {err}"), cx);
+                                cx.notify();
+                            });
+                            break;
+                        }
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            let _ = this.update(cx, |app, cx| {
+                                if app
+                                    .pending_request_moves
+                                    .get(&id)
+                                    .is_some_and(|(cur_seq, _)| *cur_seq == seq)
+                                {
+                                    app.pending_request_moves.remove(&id);
+                                }
+                                app.set_status(
+                                    "Failed to move request: storage worker is unavailable.",
+                                    cx,
+                                );
+                                cx.notify();
+                            });
+                            break;
+                        }
+                        Err(mpsc::TryRecvError::Empty) => {
+                            cx.background_executor()
+                                .timer(Duration::from_millis(10))
+                                .await;
+                        }
+                    }
                 }
-                Err(_) => {
-                    self.set_status("Failed to move request: storage timed out.", cx);
-                    cx.notify();
-                    return;
-                }
-            }
+            });
+            self.push_poll_task(task);
+            return;
+        }
+        self.apply_moved_request(&id, target_col, cx);
+    }
+
+    /// Применяет подтверждённое SQLite перемещение запроса к состоянию дерева и буферу автосохранения.
+    fn apply_moved_request(
+        &mut self,
+        id: &RequestId,
+        target_col: Option<CollectionId>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.deleted_request_ids.contains(id) {
+            return;
         }
         if let Some(meta) = self
             .store
             .requests_meta_mut()
             .iter_mut()
-            .find(|r| r.id == id)
+            .find(|r| &r.id == id)
         {
             meta.collection_id = target_col.clone();
         }
         if let Some(active) = self.store.active_request_mut()
-            && active.id == id
+            && &active.id == id
         {
             active.collection_id = target_col.clone();
         }
-        if let Some(entry) = self.pending_saves.get_mut(&id) {
+        if let Some(entry) = self.pending_saves.get_mut(id) {
             entry.template.collection_id = target_col;
         }
         self.set_status("Request moved.", cx);
@@ -1707,7 +1783,10 @@ impl CurlForgeApp {
         }
     }
 
-    /// Перемещает коллекцию с проверкой запрета циклической вложенности и существования цели.
+    /// Асинхронно перемещает коллекцию с проверкой запрета циклической вложенности и существования цели.
+    ///
+    /// Состояние дерева обновляется только после фактического подтверждения SQLite.
+    /// Монотонный номер операции не даёт старому ответу откатить более новый перенос.
     pub(super) fn move_collection(
         &mut self,
         id: CollectionId,
@@ -1722,27 +1801,94 @@ impl CurlForgeApp {
             cx.notify();
             return;
         }
-        let current_parent = self.store.collection(&id).and_then(|c| c.parent_id.clone());
+        let current_parent = self
+            .pending_collection_moves
+            .get(&id)
+            .map(|(_, pending)| pending.clone())
+            .unwrap_or_else(|| self.store.collection(&id).and_then(|c| c.parent_id.clone()));
         if current_parent == new_parent {
             return;
         }
         if let Some(worker) = &self.storage {
+            self.next_move_seq = self.next_move_seq.wrapping_add(1);
+            let seq = self.next_move_seq;
+            self.pending_collection_moves
+                .insert(id.clone(), (seq, new_parent.clone()));
             let rx = worker.move_collection(id.clone(), new_parent.clone());
-            match rx.recv_timeout(Duration::from_secs(3)) {
-                Ok(Ok(())) => {}
-                Ok(Err(err)) => {
-                    self.set_status(format!("Failed to move collection: {err}"), cx);
-                    cx.notify();
-                    return;
+            let task = cx.spawn(async move |this, cx| {
+                loop {
+                    match rx.try_recv() {
+                        Ok(Ok(())) => {
+                            let _ = this.update(cx, |app, cx| {
+                                let is_latest = app
+                                    .pending_collection_moves
+                                    .get(&id)
+                                    .is_some_and(|(cur_seq, _)| *cur_seq == seq);
+                                if is_latest {
+                                    app.pending_collection_moves.remove(&id);
+                                    app.apply_moved_collection(&id, new_parent.clone(), cx);
+                                }
+                            });
+                            break;
+                        }
+                        Ok(Err(err)) => {
+                            let _ = this.update(cx, |app, cx| {
+                                if app
+                                    .pending_collection_moves
+                                    .get(&id)
+                                    .is_some_and(|(cur_seq, _)| *cur_seq == seq)
+                                {
+                                    app.pending_collection_moves.remove(&id);
+                                }
+                                app.set_status(format!("Failed to move collection: {err}"), cx);
+                                cx.notify();
+                            });
+                            break;
+                        }
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            let _ = this.update(cx, |app, cx| {
+                                if app
+                                    .pending_collection_moves
+                                    .get(&id)
+                                    .is_some_and(|(cur_seq, _)| *cur_seq == seq)
+                                {
+                                    app.pending_collection_moves.remove(&id);
+                                }
+                                app.set_status(
+                                    "Failed to move collection: storage worker is unavailable.",
+                                    cx,
+                                );
+                                cx.notify();
+                            });
+                            break;
+                        }
+                        Err(mpsc::TryRecvError::Empty) => {
+                            cx.background_executor()
+                                .timer(Duration::from_millis(10))
+                                .await;
+                        }
+                    }
                 }
-                Err(_) => {
-                    self.set_status("Failed to move collection: storage timed out.", cx);
-                    cx.notify();
-                    return;
-                }
-            }
+            });
+            self.push_poll_task(task);
+            return;
         }
-        if let Some(col) = self.store.collections_mut().iter_mut().find(|c| c.id == id) {
+        self.apply_moved_collection(&id, new_parent, cx);
+    }
+
+    /// Применяет подтверждённое SQLite перемещение коллекции к локальному дереву.
+    fn apply_moved_collection(
+        &mut self,
+        id: &CollectionId,
+        new_parent: Option<CollectionId>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(col) = self
+            .store
+            .collections_mut()
+            .iter_mut()
+            .find(|c| &c.id == id)
+        {
             col.parent_id = new_parent;
         }
         self.set_status("Collection moved.", cx);
@@ -2965,7 +3111,7 @@ impl CurlForgeApp {
         };
         let suggested_type = crate::model::variable::suggest_variable_type("", Some(&selected));
         let name_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("e.g. token, feed_id, date_from"));
+            cx.new(|cx| InputState::new(window, cx).placeholder("e.g. token, item_id, date_from"));
         let selected_for_sub = selected.clone();
         let sub = cx.subscribe(&name_input, move |this, state, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change)
@@ -3300,12 +3446,22 @@ impl CurlForgeApp {
         }
         if let Some(worker) = &self.storage {
             let rx = worker.rename_request(request_id.clone(), trimmed.clone());
-            if let Ok(Err(err)) = rx.recv_timeout(Duration::from_secs(3)) {
-                if let Some(ActiveModal::RenameRequest { error, .. }) = &mut self.modal {
-                    *error = Some(err.to_string());
+            match rx.recv_timeout(Duration::from_secs(3)) {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    if let Some(ActiveModal::RenameRequest { error, .. }) = &mut self.modal {
+                        *error = Some(err.to_string());
+                    }
+                    cx.notify();
+                    return;
                 }
-                cx.notify();
-                return;
+                Err(_) => {
+                    if let Some(ActiveModal::RenameRequest { error, .. }) = &mut self.modal {
+                        *error = Some("Timed out waiting to rename request.".into());
+                    }
+                    cx.notify();
+                    return;
+                }
             }
         }
         if let Some(meta) = self
@@ -3383,12 +3539,22 @@ impl CurlForgeApp {
         };
         if let Some(worker) = &self.storage {
             let rx = worker.create_collection(col.clone());
-            if let Ok(Err(err)) = rx.recv_timeout(Duration::from_secs(3)) {
-                if let Some(ActiveModal::CreateCollection { error, .. }) = &mut self.modal {
-                    *error = Some(err.to_string());
+            match rx.recv_timeout(Duration::from_secs(3)) {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    if let Some(ActiveModal::CreateCollection { error, .. }) = &mut self.modal {
+                        *error = Some(err.to_string());
+                    }
+                    cx.notify();
+                    return;
                 }
-                cx.notify();
-                return;
+                Err(_) => {
+                    if let Some(ActiveModal::CreateCollection { error, .. }) = &mut self.modal {
+                        *error = Some("Timed out waiting to create collection.".into());
+                    }
+                    cx.notify();
+                    return;
+                }
             }
         }
         if let Some(pid) = &parent_id
@@ -3464,12 +3630,22 @@ impl CurlForgeApp {
         }
         if let Some(worker) = &self.storage {
             let rx = worker.rename_collection(collection_id.clone(), trimmed.clone());
-            if let Ok(Err(err)) = rx.recv_timeout(Duration::from_secs(3)) {
-                if let Some(ActiveModal::RenameCollection { error, .. }) = &mut self.modal {
-                    *error = Some(err.to_string());
+            match rx.recv_timeout(Duration::from_secs(3)) {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    if let Some(ActiveModal::RenameCollection { error, .. }) = &mut self.modal {
+                        *error = Some(err.to_string());
+                    }
+                    cx.notify();
+                    return;
                 }
-                cx.notify();
-                return;
+                Err(_) => {
+                    if let Some(ActiveModal::RenameCollection { error, .. }) = &mut self.modal {
+                        *error = Some("Timed out waiting to rename collection.".into());
+                    }
+                    cx.notify();
+                    return;
+                }
             }
         }
         if let Some(col) = self
@@ -3486,7 +3662,7 @@ impl CurlForgeApp {
     pub(super) fn open_create_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.capture_focus_before_overlay(window, cx);
         let name_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("e.g. Banner, Invideo, Prod"));
+            cx.new(|cx| InputState::new(window, cx).placeholder("e.g. Default, Staging, Prod"));
         let sub = cx.subscribe(&name_input, |this, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change)
                 && let Some(ActiveModal::CreateProfile { error, .. }) = &mut this.modal
@@ -3874,11 +4050,7 @@ impl CurlForgeApp {
                             .py(px(4.0))
                             .rounded(px(Metrics::RADIUS_MD))
                             .bg(colors.accent_soft)
-                            .child(
-                                Icon::new(IconName::SquareTerminal)
-                                    .size(px(Metrics::ICON_SM))
-                                    .text_color(colors.accent_text),
-                            )
+                            .child(img("branding/curlforge-128.png").size(px(18.0)).flex_none())
                             .child(
                                 div()
                                     .text_size(px(dm.font_secondary))
@@ -5757,7 +5929,7 @@ curl -G 'https://api.example.com/stats' \\
             }) = &mut this.modal
             {
                 *var_type = VariableType::Number;
-                name_input.update(cx, |input, cx| input.set_value("feed_id", window, cx));
+                name_input.update(cx, |input, cx| input.set_value("item_id", window, cx));
             }
             this.submit_create_variable(window, cx);
 
@@ -5765,10 +5937,10 @@ curl -G 'https://api.example.com/stats' \\
                 this.template_editor
                     .read(cx)
                     .value()
-                    .contains("{{feed_id}}")
+                    .contains("{{item_id}}")
             );
 
-            this.open_rename_variable("feed_id".to_string(), window, cx);
+            this.open_rename_variable("item_id".to_string(), window, cx);
             if let Some(ActiveModal::RenameVariable { name_input, .. }) = &mut this.modal {
                 name_input.update(cx, |input, cx| input.set_value("source_id", window, cx));
             }
@@ -5789,10 +5961,10 @@ curl -G 'https://api.example.com/stats' \\
                 this.template_editor
                     .read(cx)
                     .value()
-                    .contains("{{feed_id}}")
+                    .contains("{{item_id}}")
             );
             let active = this.store.active_request().unwrap().active_variables();
-            assert_eq!(active[0].0.name, "feed_id");
+            assert_eq!(active[0].0.name, "item_id");
             assert_eq!(active[0].1.as_str(), "99999");
         });
 
@@ -6028,7 +6200,7 @@ curl -G 'https://api.example.com/stats' \\
                 .store
                 .active_request_mut()
                 .unwrap()
-                .create_profile("Banner")
+                .create_profile("Staging")
                 .unwrap();
             this.select_profile(pid2, window, cx);
             this.toggle_response_layout(cx);
@@ -6044,7 +6216,7 @@ curl -G 'https://api.example.com/stats' \\
             assert_eq!(this.store.requests_meta().len(), 1);
             let active = this.store.active_request().unwrap();
             assert_eq!(active.profiles().len(), 2);
-            assert_eq!(active.active_profile().name, "Banner");
+            assert_eq!(active.active_profile().name, "Staging");
             assert_eq!(
                 this.store.workspace_state().response_layout,
                 ResponseLayoutMode::Right
@@ -7143,20 +7315,20 @@ curl -G 'https://api.example.com/stats' \\
             assert!(this.modal.is_none());
 
             // Importing 5 empty variables immediately populates var_inputs and formats cURL.
-            let raw_curl = "curl -X POST -H 'X-ASG-AUTH-EMAIL: {{traforamaEmail}}' -H 'X-ASG-AUTH-TOKEN: {{traforamaToken}}' -H 'Content-Type: application/json' --data-raw '{\"period\":\"{{dateFrom}} - {{dateTo}}\",\"feeds_ids\":[{{traforamaInvideoFeedId}}]}' --url 'https://example.com/api/v2/report'";
+            let raw_curl = "curl -X POST -H 'X-AUTH-EMAIL: {{exampleProviderEmail}}' -H 'X-AUTH-TOKEN: {{exampleProviderToken}}' -H 'Content-Type: application/json' --data-raw '{\"period\":\"{{dateFrom}} - {{dateTo}}\",\"item_ids\":[{{exampleReportItemId}}]}' --url 'https://example.com/api/v2/report'";
             let formatted = crate::ui::import_modal::auto_format_imported_curl(raw_curl);
             assert!(formatted.contains(" \\\n  -X POST"));
             let conv = crate::model::adapter_protocol::AdapterConversion {
-                name: "traforama flow 123".to_string(),
+                name: "example report 123".to_string(),
                 curl: formatted.clone(),
                 variables: vec![
                     crate::model::adapter_protocol::AdapterVariableSpec {
-                        name: "traforamaToken".to_string(),
+                        name: "exampleProviderToken".to_string(),
                         var_type: VariableType::Secret,
                         value: None,
                     },
                     crate::model::adapter_protocol::AdapterVariableSpec {
-                        name: "traforamaEmail".to_string(),
+                        name: "exampleProviderEmail".to_string(),
                         var_type: VariableType::Secret,
                         value: None,
                     },
@@ -7171,7 +7343,7 @@ curl -G 'https://api.example.com/stats' \\
                         value: None,
                     },
                     crate::model::adapter_protocol::AdapterVariableSpec {
-                        name: "traforamaInvideoFeedId".to_string(),
+                        name: "exampleReportItemId".to_string(),
                         var_type: VariableType::Number,
                         value: None,
                     },
@@ -7389,7 +7561,7 @@ curl -G 'https://api.example.com/stats' \\
 
         let (app1, cx1) =
             cx.add_window_view(|w, c| CurlForgeApp::new_for_test_storage(storage, w, c));
-        app1.update_in(cx1, |this, window, cx| {
+        let (profile_before, unsaved_template) = app1.update_in(cx1, |this, window, cx| {
             let profile_before = this
                 .store
                 .active_request()
@@ -7440,8 +7612,29 @@ curl -G 'https://api.example.com/stats' \\
                 "cancelling drag must not move the request"
             );
 
-            // 2. Move active request from root to collection A.
+            // 2. Move active request from root to collection A (async StorageWorker commit).
             this.handle_tree_drop(&req_drag, TreeDropTarget::Collection(col_a.clone()), cx);
+            (profile_before, unsaved_template)
+        });
+        let wait_until = |cx: &mut gpui_kit::VisualTestContext,
+                          app: &Entity<CurlForgeApp>,
+                          cond: &dyn Fn(&CurlForgeApp) -> bool| {
+            for _ in 0..200 {
+                cx.run_until_parked();
+                let done = app.read_with(cx, |this, _| cond(this));
+                if done {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+                cx.executor().advance_clock(Duration::from_millis(15));
+            }
+            panic!("timed out waiting for async tree move to commit");
+        };
+        wait_until(cx1, &app1, &|this| {
+            this.store.requests_meta()[0].collection_id.as_ref() == Some(&col_a)
+        });
+
+        app1.update_in(cx1, |this, _window, cx| {
             assert_eq!(
                 this.store.requests_meta()[0].collection_id.as_ref(),
                 Some(&col_a)
@@ -7474,6 +7667,12 @@ curl -G 'https://api.example.com/stats' \\
                 TreeDropTarget::Collection(col_b.clone()),
                 cx,
             );
+        });
+        wait_until(cx1, &app1, &|this| {
+            this.store.requests_meta()[0].collection_id.as_ref() == Some(&col_b)
+        });
+
+        app1.update_in(cx1, |this, _window, cx| {
             assert_eq!(
                 this.store.requests_meta()[0].collection_id.as_ref(),
                 Some(&col_b)
@@ -7517,6 +7716,17 @@ curl -G 'https://api.example.com/stats' \\
                 current_parent_id: Some(col_a.clone()),
             };
             this.handle_tree_drop(&child_drag, TreeDropTarget::Collection(col_b.clone()), cx);
+        });
+        wait_until(cx1, &app1, &|this| {
+            this.store
+                .collection(&col_a_child)
+                .unwrap()
+                .parent_id
+                .as_ref()
+                == Some(&col_b)
+        });
+
+        app1.update_in(cx1, |this, _window, cx| {
             assert_eq!(
                 this.store
                     .collection(&col_a_child)
@@ -7534,8 +7744,20 @@ curl -G 'https://api.example.com/stats' \\
 
             // 7. Existing Move to path (move_request / move_collection) moves items back to root.
             this.move_request(req_id.clone(), None, cx);
-            assert_eq!(this.store.requests_meta()[0].collection_id, None);
             this.move_collection(col_a_child.clone(), None, cx);
+        });
+        wait_until(cx1, &app1, &|this| {
+            this.store.requests_meta()[0].collection_id.is_none()
+                && this
+                    .store
+                    .collection(&col_a_child)
+                    .unwrap()
+                    .parent_id
+                    .is_none()
+        });
+
+        app1.update_in(cx1, |this, _window, cx| {
+            assert_eq!(this.store.requests_meta()[0].collection_id, None);
             assert_eq!(this.store.collection(&col_a_child).unwrap().parent_id, None);
 
             // Move request into col_b once more to verify SQLite persistence across restart.
@@ -7543,6 +7765,9 @@ curl -G 'https://api.example.com/stats' \\
             this.expand_collection_for_drag(col_b.clone(), cx);
             assert!(this.store.collection(&col_b).unwrap().is_expanded);
             this.best_effort_flush_on_quit(cx);
+        });
+        wait_until(cx1, &app1, &|this| {
+            this.store.requests_meta()[0].collection_id.as_ref() == Some(&col_b)
         });
         cx1.run_until_parked();
         drop(app1);
@@ -7583,6 +7808,97 @@ curl -G 'https://api.example.com/stats' \\
                 .move_collection(&col_a, Some(&CollectionId("ghost".into())))
                 .is_err()
         );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[gpui_kit::test]
+    fn async_moves_keep_latest_target_and_preserve_edits_across_flush(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let tmp = std::env::temp_dir().join(format!(
+            "curlforge_stage713_async_moves_{}",
+            uuid::Uuid::new_v4()
+        ));
+        let db_path = tmp.join("curlforge.sqlite3");
+        let secrets = std::sync::Arc::new(crate::model::MockSecretBackend::available());
+        let mut storage = SqliteStorage::open_at(&db_path, secrets.clone()).unwrap();
+
+        let col_a = CollectionId("col-a".into());
+        let col_b = CollectionId("col-b".into());
+        let col_c = CollectionId("col-c".into());
+        for (idx, (id, name)) in [
+            (col_a.clone(), "Alpha"),
+            (col_b.clone(), "Beta"),
+            (col_c.clone(), "Gamma"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            storage
+                .create_collection(&CollectionMeta {
+                    id,
+                    parent_id: None,
+                    name: name.into(),
+                    sort_order: idx as i64,
+                    is_expanded: true,
+                })
+                .unwrap();
+        }
+        let mut req = RequestTemplate::new(
+            RequestId::new(),
+            "Move Race Test",
+            "curl --url 'https://api.example.com/v1/items'",
+        );
+        req.collection_id = Some(col_a.clone());
+        let req_id = req.id.clone();
+        storage.create_request(&req).unwrap();
+
+        let (app, cx1) =
+            cx.add_window_view(|w, c| CurlForgeApp::new_for_test_storage(storage, w, c));
+
+        // Rapid A -> B -> C -> A -> C plus unsaved template edit before any ack returns.
+        let edited = "curl --url 'https://api.example.com/v1/items?edited=1'";
+        app.update_in(cx1, |this, window, cx| {
+            this.move_request(req_id.clone(), Some(col_b.clone()), cx);
+            this.move_request(req_id.clone(), Some(col_c.clone()), cx);
+            this.move_request(req_id.clone(), Some(col_a.clone()), cx);
+            this.move_request(req_id.clone(), Some(col_c.clone()), cx);
+            this.template_editor.update(cx, |ed, cx| {
+                ed.replace_all(edited, window, cx);
+            });
+            this.store
+                .active_request_mut()
+                .unwrap()
+                .sync_template(edited.to_string());
+            let _ = this.record_active_dirty();
+            this.best_effort_flush_on_quit(cx);
+        });
+
+        for _ in 0..200 {
+            cx1.run_until_parked();
+            let done = app.read_with(cx1, |this, _| {
+                this.pending_request_moves.is_empty()
+                    && this.store.requests_meta()[0].collection_id.as_ref() == Some(&col_c)
+            });
+            if done {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+            cx1.executor().advance_clock(Duration::from_millis(15));
+        }
+        app.read_with(cx1, |this, _| {
+            assert_eq!(
+                this.store.requests_meta()[0].collection_id.as_ref(),
+                Some(&col_c)
+            );
+            assert!(this.pending_request_moves.is_empty());
+        });
+        drop(app);
+
+        let reopened = SqliteStorage::open_at(&db_path, secrets).unwrap();
+        let (loaded, _) = reopened.load_request(&req_id, false).unwrap();
+        assert_eq!(loaded.collection_id.as_ref(), Some(&col_c));
+        assert_eq!(loaded.template, edited);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

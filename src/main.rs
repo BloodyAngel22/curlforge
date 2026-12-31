@@ -67,11 +67,22 @@ icon_assets!(
     ]
 );
 
-/// Объединяет стандартный набор иконок GPUI Kit с несколькими дополнительными иконками CurlForge.
+/// Идентификатор приложения в freedesktop.org / Wayland / AppStream / hicolor icon theme.
+pub const APP_ID: &str = "io.github.bloodyangel22.curlforge";
+
+const BRAND_ICON_SVG: &[u8] = include_bytes!("../assets/branding/curlforge.svg");
+const BRAND_ICON_PNG_128: &[u8] = include_bytes!("../assets/branding/icons/128x128.png");
+
+/// Объединяет стандартный набор иконок GPUI Kit, дополнительные Lucide-иконки и логотип CurlForge.
 struct CurlForgeAssets;
 
 impl AssetSource for CurlForgeAssets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        match path {
+            "branding/curlforge.svg" => return Ok(Some(Cow::Borrowed(BRAND_ICON_SVG))),
+            "branding/curlforge-128.png" => return Ok(Some(Cow::Borrowed(BRAND_ICON_PNG_128))),
+            _ => {}
+        }
         if let Some(bytes) = ExtraIcons.load(path)? {
             return Ok(Some(bytes));
         }
@@ -81,12 +92,17 @@ impl AssetSource for CurlForgeAssets {
     fn list(&self, path: &str) -> Result<Vec<SharedString>> {
         let mut items = Assets.list(path)?;
         items.extend(ExtraIcons.list(path)?);
+        if path == "branding" || path.is_empty() {
+            items.push("branding/curlforge.svg".into());
+            items.push("branding/curlforge-128.png".into());
+        }
         Ok(items)
     }
 }
 
 fn main() {
     application().with_assets(CurlForgeAssets).run(|cx| {
+        cx.set_app_identity(APP_ID, "CurlForge");
         init(cx);
 
         cx.bind_keys([
@@ -120,11 +136,13 @@ fn main() {
         let options = WindowOptions {
             window_bounds: Some(window_bounds),
             window_min_size: Some(size(px(1024.0), px(640.0))),
+            app_id: Some(APP_ID.to_string()),
             ..Default::default()
         };
 
         open_window(options, cx, move |window, cx| {
             window.set_window_title("CurlForge");
+            window.set_app_id(APP_ID);
             cx.new(|cx| CurlForgeApp::new_with_storage(storage_init, window, cx))
         })
         .detach_and_log_err(cx);
@@ -164,6 +182,8 @@ mod asset_tests {
             "icons/layers.svg",
             "icons/columns-2.svg",
             "icons/rows-2.svg",
+            "branding/curlforge.svg",
+            "branding/curlforge-128.png",
         ];
         for path in required {
             let loaded = CurlForgeAssets

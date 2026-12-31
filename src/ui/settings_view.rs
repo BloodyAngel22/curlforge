@@ -11,7 +11,7 @@ use gpui_kit::{
         input::{Input, InputState},
         kbd::Kbd,
     },
-    div,
+    div, img,
     prelude::FluentBuilder,
     px,
 };
@@ -1022,19 +1022,57 @@ fn render_about_tab(colors: &SurfaceColors) -> AnyElement {
         .flex()
         .flex_col()
         .gap(px(Metrics::SPACE_3))
-        .child(tab_heading(
-            colors,
-            "About CurlForge",
-            "Native Linux desktop client for cURL templates, variable profiles, external adapters, and execution history.",
-        ))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(Metrics::SPACE_3))
+                .child(img("branding/curlforge-128.png").size(px(48.0)).flex_none())
+                .child(tab_heading(
+                    colors,
+                    "About CurlForge",
+                    "A native cURL workspace for Linux.",
+                )),
+        )
         .child(
             setting_card(colors)
-                .child(about_row(colors, "Version", "0.1.0 (Stage 6 Theme System & UI/UX)"))
-                .child(about_row(colors, "UI stack", "Rust · GPUI · GPUI Kit (Wayland-first)"))
+                .child(about_row(
+                    colors,
+                    "Version",
+                    concat!("v", env!("CARGO_PKG_VERSION")),
+                ))
+                .child(about_row(colors, "License", "MIT License"))
+                .child(about_row(
+                    colors,
+                    "Repository",
+                    "https://github.com/BloodyAngel22/curlforge",
+                ))
+                .child(about_row(
+                    colors,
+                    "App ID",
+                    "io.github.bloodyangel22.curlforge",
+                ))
+                .child(about_row(
+                    colors,
+                    "UI stack",
+                    "Rust · GPUI · GPUI Kit (Wayland-first)",
+                ))
                 .child(about_row(colors, "HTTP engine", "System curl (>= 8.3.0)"))
-                .child(about_row(colors, "Local storage", "SQLite ($XDG_DATA_HOME/curlforge)"))
-                .child(about_row(colors, "Secret storage", "Linux Secret Service (oo7 D-Bus)"))
-                .child(about_row(colors, "Built-in themes", "13 (7 Dark, 6 Light) — docs/themes.md")),
+                .child(about_row(
+                    colors,
+                    "Local storage",
+                    "SQLite ($XDG_DATA_HOME/curlforge)",
+                ))
+                .child(about_row(
+                    colors,
+                    "Secret storage",
+                    "Linux Secret Service (oo7 D-Bus)",
+                ))
+                .child(about_row(
+                    colors,
+                    "Built-in themes",
+                    "13 (7 Dark, 6 Light) — docs/themes.md",
+                )),
         )
         .into_any_element()
 }

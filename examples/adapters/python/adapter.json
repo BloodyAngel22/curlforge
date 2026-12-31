@@ -1,0 +1,10 @@
+{
+  "id": "json-report-python",
+  "name": "JSON Report Example (Python)",
+  "version": "1.0.0",
+  "protocol_version": 1,
+  "description": "Convert a synthetic JSON report configuration into a cURL template with typed variables and a Secret token",
+  "command": "./adapter.py",
+  "args": [],
+  "input_formats": ["json"]
+}

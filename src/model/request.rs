@@ -1780,24 +1780,24 @@ curl -G 'https://api.example.com/stats' \\
         );
         let first_range = find_range(&req.template, "12345");
         let _ = req
-            .create_variable(first_range, "feed_id", VariableType::Number)
+            .create_variable(first_range, "item_id", VariableType::Number)
             .unwrap();
 
         let second_range = find_range(&req.template, "12345");
         let duplicate = req
-            .create_variable(second_range.clone(), "feed_id", VariableType::Text)
+            .create_variable(second_range.clone(), "item_id", VariableType::Text)
             .unwrap();
         assert_eq!(
             duplicate,
             CreateVariableOutcome::AlreadyExists {
-                name: "feed_id".to_string(),
+                name: "item_id".to_string(),
                 existing_type: VariableType::Number,
             }
         );
 
-        let edit = req.reuse_variable(second_range, "feed_id").unwrap();
-        assert_eq!(edit.replacement, "{{feed_id}}");
-        assert_eq!(req.template, "curl -d 'a={{feed_id}}' -d 'b={{feed_id}}'");
+        let edit = req.reuse_variable(second_range, "item_id").unwrap();
+        assert_eq!(edit.replacement, "{{item_id}}");
+        assert_eq!(req.template, "curl -d 'a={{item_id}}' -d 'b={{item_id}}'");
         assert_eq!(req.active_variables().len(), 1);
     }
 
@@ -1809,7 +1809,7 @@ curl -G 'https://api.example.com/stats' \\
             "curl '{{host}}/a' '{{host}}/b'",
         );
         let default_pid = req.active_profile_id().clone();
-        let banner_pid = req.create_profile("Banner").unwrap();
+        let staging_pid = req.create_profile("Staging").unwrap();
 
         let first = find_range(&req.template, "host");
         let _ = req.create_variable(first, "api_host", VariableType::Text);
@@ -1818,8 +1818,8 @@ curl -G 'https://api.example.com/stats' \\
 
         req.set_variable_value("api_host", "https://default.example.com")
             .unwrap();
-        req.select_profile(&banner_pid).unwrap();
-        req.set_variable_value("api_host", "https://banner.example.com")
+        req.select_profile(&staging_pid).unwrap();
+        req.set_variable_value("api_host", "https://staging.example.com")
             .unwrap();
 
         let edits = req.rename_variable("api_host", "base_url").unwrap();
@@ -1828,7 +1828,7 @@ curl -G 'https://api.example.com/stats' \\
         assert_eq!(req.definition("base_url").unwrap().id, var_id);
         assert_eq!(
             req.value("base_url").unwrap().as_str(),
-            "https://banner.example.com"
+            "https://staging.example.com"
         );
         req.select_profile(&default_pid).unwrap();
         assert_eq!(
@@ -1842,54 +1842,45 @@ curl -G 'https://api.example.com/stats' \\
     fn restores_values_across_all_profiles_on_undo_and_redo() {
         let mut req = RequestTemplate::new(RequestId::new(), "Stats", "curl -d 'feed=12345'");
         let default_pid = req.active_profile_id().clone();
-        let invideo_pid = req.create_profile("Invideo").unwrap();
+        let prod_pid = req.create_profile("Production").unwrap();
         let original = req.template.clone();
 
         let range = find_range(&req.template, "12345");
         let _ = req
-            .create_variable(range, "feed_id", VariableType::Number)
+            .create_variable(range, "item_id", VariableType::Number)
             .unwrap();
         let after_create = req.template.clone();
-        let var_id = req.definition("feed_id").unwrap().id.clone();
+        let var_id = req.definition("item_id").unwrap().id.clone();
 
         // New variable must be empty in non-active profiles.
-        assert_eq!(req.profile(&invideo_pid).unwrap().value_str(&var_id), "");
+        assert_eq!(req.profile(&prod_pid).unwrap().value_str(&var_id), "");
 
-        req.select_profile(&invideo_pid).unwrap();
-        req.set_variable_value("feed_id", "77777").unwrap();
+        req.select_profile(&prod_pid).unwrap();
+        req.set_variable_value("item_id", "77777").unwrap();
         req.select_profile(&default_pid).unwrap();
 
-        let _ = req.rename_variable("feed_id", "source_id").unwrap();
+        let _ = req.rename_variable("item_id", "source_id").unwrap();
         let after_rename = req.template.clone();
         req.set_variable_value("source_id", "99999").unwrap();
 
         // Undo rename
         req.sync_template_with_history(after_create.clone(), HistoryDirection::Undo);
-        assert_eq!(req.definition("feed_id").unwrap().id, var_id);
-        assert_eq!(req.value("feed_id").unwrap().as_str(), "99999");
-        assert_eq!(
-            req.profile(&invideo_pid).unwrap().value_str(&var_id),
-            "77777"
-        );
+        assert_eq!(req.definition("item_id").unwrap().id, var_id);
+        assert_eq!(req.value("item_id").unwrap().as_str(), "99999");
+        assert_eq!(req.profile(&prod_pid).unwrap().value_str(&var_id), "77777");
 
         // Undo create
         req.sync_template_with_history(original, HistoryDirection::Undo);
         assert!(req.active_variables().is_empty());
         assert_eq!(req.unused_variables().len(), 1);
-        assert_eq!(
-            req.profile(&invideo_pid).unwrap().value_str(&var_id),
-            "77777"
-        );
+        assert_eq!(req.profile(&prod_pid).unwrap().value_str(&var_id), "77777");
 
         // Redo create and rename
         req.sync_template_with_history(after_create, HistoryDirection::Redo);
         req.sync_template_with_history(after_rename, HistoryDirection::Redo);
         assert_eq!(req.definition("source_id").unwrap().id, var_id);
         assert_eq!(req.value("source_id").unwrap().as_str(), "99999");
-        assert_eq!(
-            req.profile(&invideo_pid).unwrap().value_str(&var_id),
-            "77777"
-        );
+        assert_eq!(req.profile(&prod_pid).unwrap().value_str(&var_id), "77777");
     }
 
     #[test]
@@ -1903,28 +1894,28 @@ curl -G 'https://api.example.com/stats' \\
 
         let range = find_range(&req.template, "12345");
         let _ = req
-            .create_variable(range, "feed_id", VariableType::Number)
+            .create_variable(range, "item_id", VariableType::Number)
             .unwrap();
-        let banner_pid = req.create_profile("Banner").unwrap();
-        let invideo_pid = req.duplicate_profile(&banner_pid, "Invideo").unwrap();
+        let staging_pid = req.create_profile("Staging").unwrap();
+        let prod_pid = req.duplicate_profile(&staging_pid, "Production").unwrap();
 
-        req.select_profile(&banner_pid).unwrap();
-        req.set_variable_value("feed_id", "111").unwrap();
-        req.select_profile(&invideo_pid).unwrap();
-        req.set_variable_value("feed_id", "222").unwrap();
+        req.select_profile(&staging_pid).unwrap();
+        req.set_variable_value("item_id", "111").unwrap();
+        req.select_profile(&prod_pid).unwrap();
+        req.set_variable_value("item_id", "222").unwrap();
 
         req.select_profile(&default_pid).unwrap();
-        assert_eq!(req.value("feed_id").unwrap().as_str(), "12345");
-        req.select_profile(&banner_pid).unwrap();
-        assert_eq!(req.value("feed_id").unwrap().as_str(), "111");
-        req.select_profile(&invideo_pid).unwrap();
-        assert_eq!(req.value("feed_id").unwrap().as_str(), "222");
+        assert_eq!(req.value("item_id").unwrap().as_str(), "12345");
+        req.select_profile(&staging_pid).unwrap();
+        assert_eq!(req.value("item_id").unwrap().as_str(), "111");
+        req.select_profile(&prod_pid).unwrap();
+        assert_eq!(req.value("item_id").unwrap().as_str(), "222");
 
         // Snapshot taken before switching must stay immutable.
-        let snap_invideo = req.snapshot();
-        req.select_profile(&banner_pid).unwrap();
-        assert_eq!(snap_invideo.values["feed_id"].as_str(), "222");
-        assert_eq!(req.value("feed_id").unwrap().as_str(), "111");
+        let snap_prod = req.snapshot();
+        req.select_profile(&staging_pid).unwrap();
+        assert_eq!(snap_prod.values["item_id"].as_str(), "222");
+        assert_eq!(req.value("item_id").unwrap().as_str(), "111");
     }
 
     #[test]
@@ -1932,23 +1923,23 @@ curl -G 'https://api.example.com/stats' \\
         let mut req = RequestTemplate::new(
             RequestId::new(),
             "Stats",
-            "curl 'https://api.example.com' -d 'n={{feed_id}}'",
+            "curl 'https://api.example.com' -d 'n={{item_id}}'",
         );
         let v1 = req.validate_resolved();
         assert!(!v1.can_copy());
-        assert!(v1.invalid_variables.contains("feed_id"));
+        assert!(v1.invalid_variables.contains("item_id"));
 
-        req.define_variable("feed_id", VariableType::Number, "not_a_number")
+        req.define_variable("item_id", VariableType::Number, "not_a_number")
             .unwrap();
         let v2 = req.validate_resolved();
         assert!(!v2.can_copy());
-        assert!(v2.invalid_variables.contains("feed_id"));
+        assert!(v2.invalid_variables.contains("item_id"));
 
-        req.set_variable_value("feed_id", "12345").unwrap();
+        req.set_variable_value("item_id", "12345").unwrap();
         assert!(req.validate_resolved().can_copy());
 
         req.sync_template(
-            "curl 'https://api.example.com' -d 'n={{feed_id}}' -d 'note={{note}}'".to_string(),
+            "curl 'https://api.example.com' -d 'n={{item_id}}' -d 'note={{note}}'".to_string(),
         );
         req.define_variable("note", VariableType::Text, "").unwrap();
         assert!(req.validate_resolved().can_copy());
@@ -2045,7 +2036,7 @@ curl -G 'https://api.example.com/stats' \\
         let _ = req
             .create_variable(tok_range, "token", VariableType::Secret)
             .unwrap();
-        let pid2 = req.create_profile("Banner").unwrap();
+        let pid2 = req.create_profile("Staging").unwrap();
         req.select_profile(&pid2).unwrap();
         req.set_variable_value("token", "banner_secret").unwrap();
 

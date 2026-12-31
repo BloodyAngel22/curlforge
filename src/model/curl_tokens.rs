@@ -217,7 +217,7 @@ mod tests {
 
     #[test]
     fn covers_every_byte_without_gaps_or_overlaps() {
-        let src = "curl -G 'https://api.example.com/stats' \\\n  -H 'Authorization: Bearer {{token}}' \\\n  --data-urlencode 'feed={{feed_id}}'";
+        let src = "curl -G 'https://api.example.com/stats' \\\n  -H 'Authorization: Bearer {{token}}' \\\n  --data-urlencode 'item={{item_id}}'";
         let tokens = tokenize_curl(src);
 
         let mut expected_start = 0;

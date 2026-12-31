@@ -936,17 +936,17 @@ mod tests {
 
     #[test]
     fn resolves_nested_json_strings_and_standalone_values_properly() {
-        let tpl = r#"curl 'https://api.example.com/stats' -H 'Content-Type: application/json' -d '{"name":"{{name}}","feed_id":{{feed_id}},"ok":{{ok}}}'"#;
+        let tpl = r#"curl 'https://api.example.com/stats' -H 'Content-Type: application/json' -d '{"name":"{{name}}","item_id":{{item_id}},"ok":{{ok}}}'"#;
         let prepared = prepare_request(
             tpl,
             &defs(&[
                 ("name", VariableType::Text),
-                ("feed_id", VariableType::Number),
+                ("item_id", VariableType::Number),
                 ("ok", VariableType::Text),
             ]),
             &vals(&[
                 ("name", r#"John "Smith""#),
-                ("feed_id", "12345"),
+                ("item_id", "12345"),
                 ("ok", "true"),
             ]),
         )
@@ -958,12 +958,12 @@ mod tests {
         });
         assert_eq!(
             body,
-            Some(r#"{"name":"John \"Smith\"","feed_id":12345,"ok":true}"#)
+            Some(r#"{"name":"John \"Smith\"","item_id":12345,"ok":true}"#)
         );
         assert!(
             prepared
                 .to_resolved_curl()
-                .contains(r#"-d '{"name":"John \"Smith\"","feed_id":12345,"ok":true}'"#)
+                .contains(r#"-d '{"name":"John \"Smith\"","item_id":12345,"ok":true}'"#)
         );
     }
 

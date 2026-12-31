@@ -692,8 +692,8 @@ print(json.dumps({
     "status": "success",
     "request": {
         "name": "Demo",
-        "curl": "curl -G 'https://example.com/api' --data-urlencode 'id={{feed_id}}'",
-        "variables": [{"name": "feed_id", "type": "number", "value": "42"}]
+        "curl": "curl -G 'https://example.com/api' --data-urlencode 'id={{item_id}}'",
+        "variables": [{"name": "item_id", "type": "number", "value": "42"}]
     },
     "warnings": []
 }))

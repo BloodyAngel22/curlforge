@@ -4,8 +4,8 @@
 Converts lines like:
     method=GET
     url=https://example.com/api
-    feed_id=12345
-into a cURL template with a typed `feed_id` variable.
+    item_id=12345
+into a cURL template with a typed `item_id` variable.
 """
 
 import json
@@ -81,15 +81,15 @@ def main() -> None:
 
     safe_url = url.replace("'", "'\"'\"'")
     variables = []
-    if "feed_id" in pairs:
-        feed_id = pairs["feed_id"]
+    if "item_id" in pairs:
+        item_id = pairs["item_id"]
         if method == "GET":
-            curl = f"curl -G --url '{safe_url}' --data-urlencode 'feed_id={{{{feed_id}}}}'"
+            curl = f"curl -G --url '{safe_url}' --data-urlencode 'item_id={{{{item_id}}}}'"
         else:
-            curl = f"curl -X POST --url '{safe_url}' --data-urlencode 'feed_id={{{{feed_id}}}}'"
-        var_entry = {"name": "feed_id", "type": "number"}
-        if feed_id:
-            var_entry["value"] = feed_id
+            curl = f"curl -X POST --url '{safe_url}' --data-urlencode 'item_id={{{{item_id}}}}'"
+        var_entry = {"name": "item_id", "type": "number"}
+        if item_id:
+            var_entry["value"] = item_id
         variables.append(var_entry)
     else:
         curl = (

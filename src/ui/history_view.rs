@@ -1381,9 +1381,9 @@ fn render_compare_view(
                 .child(
                     div()
                         .flex()
+                        .flex_none()
                         .items_center()
                         .gap(px(dm.gap_md))
-                        .min_w_0()
                         .child(
                             Button::new("diff-back-btn")
                                 .secondary()
@@ -1417,11 +1417,15 @@ fn render_compare_view(
                 .child(
                     div()
                         .flex()
-                        .items_center()
-                        .gap(px(dm.gap_md))
+                        .flex_1()
                         .min_w_0()
+                        .overflow_hidden()
+                        .items_center()
+                        .justify_end()
+                        .gap(px(dm.gap_md))
                         .child(
                             div()
+                                .min_w_0()
                                 .truncate()
                                 .text_size(px(dm.font_caption))
                                 .text_color(colors.text_secondary)
@@ -1429,6 +1433,7 @@ fn render_compare_view(
                         )
                         .child(
                             icon_button_d("diff-copy-btn", IconName::Copy, "Copy unified diff", dm)
+                                .flex_none()
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.copy_active_diff(cx);
                                 })),

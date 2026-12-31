@@ -1,0 +1,12 @@
+{
+  "name": "Daily Metrics Report (Go)",
+  "endpoint": "https://api.example.com/v1/statistics",
+  "method": "POST",
+  "token": "demo-token-replace-me",
+  "resource_id": 1042,
+  "date_from": "2026-12-01",
+  "date_to": "2026-12-31",
+  "extra_params": {
+    "group_by": "day"
+  }
+}

@@ -374,7 +374,7 @@ mod tests {
 
     #[test]
     fn validates_good_variable_names() {
-        for name in ["token", "feed_id", "_private", "API_KEY_2", "dateFrom"] {
+        for name in ["token", "item_id", "_private", "API_KEY_2", "dateFrom"] {
             assert_eq!(
                 validate_variable_name(name),
                 Ok(()),
@@ -451,10 +451,10 @@ mod tests {
             "refreshToken",
             "provider_access_token",
             "email",
-            "traforamaEmail",
-            "traforamaToken",
-            "richadsApiKey",
-            "galaksionPassword",
+            "exampleProviderEmail",
+            "exampleProviderToken",
+            "reportServiceApiKey",
+            "statisticsApiPassword",
             "password",
             "passwd",
             "pwd",
@@ -487,7 +487,7 @@ mod tests {
             "apiUrl",
             "api_endpoint",
             "tokenCount",
-            "feedId",
+            "itemId",
             "dateFrom",
             "dateTo",
             "groupBy",

@@ -1,0 +1,10 @@
+{
+  "id": "json-report-go",
+  "name": "JSON Report Example (Go)",
+  "version": "1.0.0",
+  "protocol_version": 1,
+  "description": "Convert a synthetic JSON report configuration into a cURL template (compiled Go binary, stdlib only)",
+  "command": "./go-report-adapter",
+  "args": [],
+  "input_formats": ["json"]
+}

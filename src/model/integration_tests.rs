@@ -213,7 +213,7 @@ fn executes_get_with_query_params_and_duplicate_headers() {
     });
 
     let tpl = format!(
-        "curl -G '{}' -H 'Authorization: Bearer {{{{token}}}}' -H 'X-Req-Dup: one' -H 'X-Req-Dup: two' --data-urlencode 'q={{{{query}}}}' --data-urlencode 'feed={{{{feed_id}}}}'",
+        "curl -G '{}' -H 'Authorization: Bearer {{{{token}}}}' -H 'X-Req-Dup: one' -H 'X-Req-Dup: two' --data-urlencode 'q={{{{query}}}}' --data-urlencode 'feed={{{{item_id}}}}'",
         server.url("/search")
     );
     let prepared = prepare_request(
@@ -221,12 +221,12 @@ fn executes_get_with_query_params_and_duplicate_headers() {
         &defs(&[
             ("token", VariableType::Secret),
             ("query", VariableType::Text),
-            ("feed_id", VariableType::Number),
+            ("item_id", VariableType::Number),
         ]),
         &vals(&[
             ("token", "tok_test_123"),
             ("query", "привет мир & x=1"),
-            ("feed_id", "42"),
+            ("item_id", "42"),
         ]),
     )
     .unwrap();
@@ -267,7 +267,7 @@ fn verifies_send_and_copied_resolved_equivalence() {
     });
 
     let tpl = format!(
-        "curl -X POST '{}' -H 'Content-Type: application/json' -H 'X-Custom: a' -H 'X-Custom: b' -H 'Authorization: Bearer {{{{token}}}}' -A 'CurlForge-Test/2.0' -b 'sid=abc' -d '{{\"name\":\"{{{{name}}}}\",\"feed_id\":{{{{feed_id}}}},\"note\":\"{{{{note}}}}\"}}'",
+        "curl -X POST '{}' -H 'Content-Type: application/json' -H 'X-Custom: a' -H 'X-Custom: b' -H 'Authorization: Bearer {{{{token}}}}' -A 'CurlForge-Test/2.0' -b 'sid=abc' -d '{{\"name\":\"{{{{name}}}}\",\"item_id\":{{{{item_id}}}},\"note\":\"{{{{note}}}}\"}}'",
         server.url("/items?raw=1")
     );
     let prepared = prepare_request(
@@ -275,13 +275,13 @@ fn verifies_send_and_copied_resolved_equivalence() {
         &defs(&[
             ("token", VariableType::Secret),
             ("name", VariableType::Text),
-            ("feed_id", VariableType::Number),
+            ("item_id", VariableType::Number),
             ("note", VariableType::Text),
         ]),
         &vals(&[
             ("token", "eq_secret_token!"),
             ("name", "John \"Smith\" \\ 'Jr'"),
-            ("feed_id", "12345"),
+            ("item_id", "12345"),
             ("note", "line1\nline2\t{{literal}} 🚀"),
         ]),
     )
