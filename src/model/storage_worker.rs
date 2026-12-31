@@ -47,6 +47,10 @@ enum DbCommand {
         req: RequestTemplate,
         reply: Reply<()>,
     },
+    ImportRequest {
+        req: RequestTemplate,
+        reply: Reply<SecretSyncOutcome>,
+    },
     RenameRequest {
         id: RequestId,
         name: String,
@@ -220,6 +224,16 @@ impl StorageWorker {
     pub fn create_request(&self, req: RequestTemplate) -> Receiver<Result<(), StorageError>> {
         let (reply, rx) = mpsc::channel();
         self.send(DbCommand::CreateRequest { req, reply });
+        rx
+    }
+
+    /// Атомарно сохраняет импортированный запрос вместе с переменными и секретами в фоновом потоке.
+    pub fn import_request(
+        &self,
+        req: RequestTemplate,
+    ) -> Receiver<Result<SecretSyncOutcome, StorageError>> {
+        let (reply, rx) = mpsc::channel();
+        self.send(DbCommand::ImportRequest { req, reply });
         rx
     }
 
@@ -496,6 +510,9 @@ fn worker_loop(mut storage: SqliteStorage, rx: Receiver<DbCommand>) {
             }
             DbCommand::CreateRequest { req, reply } => {
                 let _ = reply.send(storage.create_request(&req));
+            }
+            DbCommand::ImportRequest { req, reply } => {
+                let _ = reply.send(storage.import_request(&req));
             }
             DbCommand::RenameRequest { id, name, reply } => {
                 let _ = reply.send(storage.rename_request(&id, &name));

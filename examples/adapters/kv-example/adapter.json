@@ -1,0 +1,10 @@
+{
+  "id": "kv-example",
+  "name": "Key-Value Example",
+  "version": "1.0.0",
+  "protocol_version": 1,
+  "description": "Convert simple key=value lines into a cURL template",
+  "command": "./kv-adapter.py",
+  "args": [],
+  "input_formats": ["text"]
+}

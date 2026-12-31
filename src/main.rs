@@ -15,8 +15,10 @@ use gpui_kit::{
 
 use model::{OsSecretBackend, SqliteStorage, default_db_path};
 use ui::{
-    ApplyFind, CopyCurrent, CreateVariableAction, CurlForgeApp, FormatCurlAction, NewRequestAction,
-    SaveNowAction, SendRequestAction, ToggleLeftPanel, ToggleRightPanel,
+    ApplyFind, CopyCurrent, CreateVariableAction, CurlForgeApp, CyclePaneFocusAction,
+    FormatCurlAction, NewRequestAction, OpenCommandPalette, OpenContextMenuAction, OpenQuickSearch,
+    OpenSettingsAction, RenameSelectedAction, SaveNowAction, SendRequestAction, ToggleLeftPanel,
+    ToggleRightPanel,
 };
 
 // Добавляем только те Lucide-иконки, которых нет в базовом наборе `Assets`,
@@ -47,8 +49,18 @@ icon_assets!(
         Save,
         ShieldAlert,
         RotateCw,
+        RotateCcw,
         Columns2,
-        Rows2
+        Rows2,
+        Command,
+        Keyboard,
+        Info,
+        CalendarClock,
+        GitCompareArrows,
+        Settings2,
+        Pin,
+        ArrowLeft,
+        Check
     ]
 );
 
@@ -84,6 +96,12 @@ fn main() {
             KeyBinding::new("ctrl-f", ApplyFind, None),
             KeyBinding::new("ctrl-enter", SendRequestAction, None),
             KeyBinding::new("ctrl-shift-f", FormatCurlAction, None),
+            KeyBinding::new("ctrl-p", OpenQuickSearch, None),
+            KeyBinding::new("ctrl-shift-p", OpenCommandPalette, None),
+            KeyBinding::new("ctrl-,", OpenSettingsAction, None),
+            KeyBinding::new("f2", RenameSelectedAction, None),
+            KeyBinding::new("f6", CyclePaneFocusAction, None),
+            KeyBinding::new("shift-f10", OpenContextMenuAction, None),
         ]);
 
         let secrets = Arc::new(OsSecretBackend::new());
@@ -94,11 +112,11 @@ fn main() {
 
         let window_bounds = WindowBounds::Windowed(bounds(
             gpui_kit::point(px(120.0), px(80.0)),
-            size(px(1280.0), px(760.0)),
+            size(px(1360.0), px(820.0)),
         ));
         let options = WindowOptions {
             window_bounds: Some(window_bounds),
-            window_min_size: Some(size(px(860.0), px(520.0))),
+            window_min_size: Some(size(px(960.0), px(600.0))),
             ..Default::default()
         };
 

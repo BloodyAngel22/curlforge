@@ -1,5 +1,8 @@
 //! Прикладная модель данных CurlForge, не зависящая от GPUI.
 
+pub mod adapter_manager;
+pub mod adapter_protocol;
+pub mod adapter_runner;
 pub mod curl_parser;
 pub mod curl_tokens;
 pub mod diff;
@@ -17,6 +20,8 @@ pub mod storage_worker;
 pub mod template;
 pub mod variable;
 
+#[cfg(test)]
+mod adapter_integration_tests;
 #[cfg(test)]
 mod integration_tests;
 

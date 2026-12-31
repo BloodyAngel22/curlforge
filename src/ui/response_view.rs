@@ -12,7 +12,7 @@ use gpui_kit::{
     ParentElement, StatefulInteractiveElement, Styled, UniformListScrollHandle, Window,
     assets::IconName as LucideIcon,
     component::{
-        Disableable, Icon, IconName, Sizable,
+        Disableable, Icon, IconName,
         button::{Button, ButtonVariants},
         input::{Editor, EditorState},
     },
@@ -27,8 +27,9 @@ use crate::model::{
     pretty_print_json_with_info, pretty_print_xml,
 };
 
+use super::components::{empty_state, icon_button, loading_state, segmented_tab, status_badge};
 use super::response_highlighter::response_highlighter_factory;
-use super::theme::{SurfaceColors, SyntaxPalette};
+use super::theme::{Metrics, SurfaceColors, SyntaxPalette};
 
 /// Четыре режима отображения ответа в нижней / правой панели.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -365,24 +366,24 @@ pub fn render_response_panel(
         .bg(colors.app_bg)
         .flex()
         .flex_col()
-        // Верхняя строка: метка RESPONSE, статус/время/размер, переключатель вкладок и кнопки.
+        // Верхняя строка: переключатель Response | History, статус/время/размер, вкладки и действия.
         .child(
             div()
-                .h(px(36.0))
+                .h(px(Metrics::PANEL_HEADER_H))
                 .flex_none()
-                .px(px(10.0))
+                .px(px(Metrics::SPACE_3))
                 .bg(colors.panel_header_bg)
                 .border_b_1()
-                .border_color(colors.border)
+                .border_color(colors.separator)
                 .flex()
                 .items_center()
                 .justify_between()
-                .gap(px(8.0))
+                .gap(px(Metrics::SPACE_2))
                 .child(
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(8.0))
+                        .gap(px(Metrics::SPACE_2))
                         .min_w_0()
                         .child(super::history_view::render_pane_mode_toggle(
                             colors,
@@ -393,39 +394,34 @@ pub fn render_response_panel(
                         .when_some(
                             status_meta.clone(),
                             |el, (label, color, time, size, redir, _)| {
-                                el.child(
-                                    div()
-                                        .px(px(6.0))
-                                        .py(px(1.0))
-                                        .rounded(px(4.0))
-                                        .bg(gpui_kit::hsla(color.h, color.s, color.l, 0.14))
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(color)
-                                        .child(label),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(colors.text_secondary)
-                                        .child(time),
-                                )
-                                .child(div().text_xs().text_color(colors.text_muted).child(size))
-                                .when(redir > 0, |e| {
-                                    e.child(
+                                el.child(status_badge(label, color, None))
+                                    .child(
                                         div()
-                                            .px(px(5.0))
-                                            .py(px(1.0))
-                                            .rounded(px(4.0))
-                                            .bg(colors.elevated_bg)
-                                            .text_xs()
-                                            .text_color(colors.text_muted)
-                                            .child(format!(
-                                                "{redir} {}",
-                                                if redir == 1 { "redirect" } else { "redirects" }
-                                            )),
+                                            .text_size(px(Metrics::FONT_SECONDARY))
+                                            .text_color(colors.text_secondary)
+                                            .child(time),
                                     )
-                                })
+                                    .child(
+                                        div()
+                                            .text_size(px(Metrics::FONT_SECONDARY))
+                                            .text_color(colors.text_muted)
+                                            .child(size),
+                                    )
+                                    .when(redir > 0, |e| {
+                                        e.child(
+                                            div()
+                                                .px(px(6.0))
+                                                .py(px(1.0))
+                                                .rounded(px(Metrics::RADIUS_SM))
+                                                .bg(colors.elevated_bg)
+                                                .text_size(px(Metrics::FONT_CAPTION))
+                                                .text_color(colors.text_secondary)
+                                                .child(format!(
+                                                    "{redir} {}",
+                                                    if redir == 1 { "redirect" } else { "redirects" }
+                                                )),
+                                        )
+                                    })
                             },
                         ),
                 )
@@ -433,22 +429,23 @@ pub fn render_response_panel(
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(6.0))
+                        .gap(px(Metrics::SPACE_2))
                         .child(
                             div()
                                 .flex()
                                 .items_center()
                                 .p(px(2.0))
-                                .rounded(px(6.0))
+                                .rounded(px(Metrics::RADIUS_MD))
                                 .bg(colors.editor_bg)
                                 .border_1()
-                                .border_color(colors.border)
+                                .border_color(colors.separator)
                                 .gap(px(2.0))
                                 .child(mode_tab(
                                     "resp-tab-pretty",
                                     "Pretty",
                                     ResponseViewMode::Pretty,
                                     mode,
+                                    colors,
                                     cx,
                                 ))
                                 .child(mode_tab(
@@ -456,6 +453,7 @@ pub fn render_response_panel(
                                     "Tree",
                                     ResponseViewMode::Tree,
                                     mode,
+                                    colors,
                                     cx,
                                 ))
                                 .child(mode_tab(
@@ -463,6 +461,7 @@ pub fn render_response_panel(
                                     "Raw",
                                     ResponseViewMode::Raw,
                                     mode,
+                                    colors,
                                     cx,
                                 ))
                                 .child(mode_tab(
@@ -470,35 +469,36 @@ pub fn render_response_panel(
                                     "Headers",
                                     ResponseViewMode::Headers,
                                     mode,
+                                    colors,
                                     cx,
                                 )),
                         )
                         .when(has_response, |el| {
                             el.child(
-                                Button::new("resp-find-btn")
-                                    .ghost()
-                                    .xsmall()
-                                    .disabled(!can_search)
-                                    .icon(IconName::Search)
-                                    .tooltip("Find in response")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.open_response_search(window, cx);
-                                    })),
+                                icon_button(
+                                    "resp-find-btn",
+                                    IconName::Search,
+                                    "Find in response (Ctrl+F)",
+                                )
+                                .disabled(!can_search)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_response_search(window, cx);
+                                })),
                             )
                             .child(
-                                Button::new("resp-copy-btn")
-                                    .ghost()
-                                    .xsmall()
-                                    .disabled(!can_copy_body && mode != ResponseViewMode::Headers)
-                                    .icon(IconName::Copy)
-                                    .tooltip(match mode {
+                                icon_button(
+                                    "resp-copy-btn",
+                                    IconName::Copy,
+                                    match mode {
                                         ResponseViewMode::Headers => "Copy all headers",
                                         ResponseViewMode::Pretty => "Copy pretty body",
                                         _ => "Copy raw body",
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.copy_active_response(cx);
-                                    })),
+                                    },
+                                )
+                                .disabled(!can_copy_body && mode != ResponseViewMode::Headers)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.copy_active_response(cx);
+                                })),
                             )
                         }),
                 ),
@@ -508,11 +508,11 @@ pub fn render_response_panel(
             let elapsed_str = format_duration_display(input.running_elapsed.unwrap_or_default());
             el.child(
                 div()
-                    .px(px(12.0))
-                    .py(px(5.0))
+                    .px(px(Metrics::SPACE_3))
+                    .py(px(6.0))
                     .bg(colors.accent_soft)
                     .border_b_1()
-                    .border_color(colors.border)
+                    .border_color(colors.separator)
                     .flex()
                     .items_center()
                     .justify_between()
@@ -520,20 +520,26 @@ pub fn render_response_panel(
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(6.0))
+                            .gap(px(Metrics::SPACE_2))
                             .child(
                                 Icon::new(LucideIcon::LoaderCircle)
-                                    .size(px(12.0))
-                                    .text_color(colors.accent),
+                                    .size(px(Metrics::ICON_SM))
+                                    .text_color(colors.accent_text),
                             )
-                            .child(div().text_xs().text_color(colors.accent).child(format!(
-                                "Sending request… ({elapsed_str}). Previous response shown below."
-                            ))),
+                            .child(
+                                div()
+                                    .text_size(px(Metrics::FONT_SECONDARY))
+                                    .text_color(colors.text_primary)
+                                    .child(format!(
+                                        "Sending request… ({elapsed_str}). Previous response shown below."
+                                    )),
+                            ),
                     )
                     .child(
                         Button::new("resp-banner-cancel")
-                            .ghost()
-                            .xsmall()
+                            .danger()
+                            .h(px(Metrics::CONTROL_H))
+                            .icon(LucideIcon::Square)
                             .label("Cancel")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.cancel_active_request(cx);
@@ -545,14 +551,14 @@ pub fn render_response_panel(
         .when_some(last_error.cloned(), |el, err| {
             let is_cancel = err.kind == ExecutionErrorKind::Cancelled;
             let banner_bg = if is_cancel {
-                rgb(0x1f1c14)
+                colors.warning_bg
             } else {
-                rgb(0x2d1618)
+                colors.danger_bg
             };
             let banner_border = if is_cancel {
-                rgb(0x3f3620)
+                colors.warning_border
             } else {
-                rgb(0x5c272c)
+                colors.danger_border
             };
             let accent = if is_cancel {
                 colors.warning
@@ -562,14 +568,14 @@ pub fn render_response_panel(
             el.child(
                 div()
                     .id("response-error-banner")
-                    .px(px(12.0))
-                    .py(px(7.0))
+                    .px(px(Metrics::SPACE_3))
+                    .py(px(Metrics::SPACE_2))
                     .bg(banner_bg)
                     .border_b_1()
                     .border_color(banner_border)
                     .flex()
                     .flex_col()
-                    .gap(px(2.0))
+                    .gap(px(4.0))
                     .child(
                         div()
                             .flex()
@@ -579,19 +585,19 @@ pub fn render_response_panel(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(6.0))
+                                    .gap(px(Metrics::SPACE_2))
                                     .child(
                                         if is_cancel {
                                             Icon::new(LucideIcon::Ban)
                                         } else {
                                             Icon::new(IconName::CircleAlert)
                                         }
-                                        .size(px(13.0))
+                                        .size(px(Metrics::ICON_SM))
                                         .text_color(accent),
                                     )
                                     .child(
                                         div()
-                                            .text_xs()
+                                            .text_size(px(Metrics::FONT_SECONDARY))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(accent)
                                             .child(err.kind.title()),
@@ -599,21 +605,21 @@ pub fn render_response_panel(
                             )
                             .child(
                                 div()
-                                    .text_xs()
-                                    .text_color(colors.text_muted)
+                                    .text_size(px(Metrics::FONT_CAPTION))
+                                    .text_color(colors.text_secondary)
                                     .child(format_duration_display(err.elapsed)),
                             ),
                     )
                     .child(
                         div()
-                            .text_xs()
+                            .text_size(px(Metrics::FONT_SECONDARY))
                             .text_color(colors.text_primary)
                             .child(err.message),
                     )
                     .when(has_response, |e| {
                         e.child(
                             div()
-                                .text_xs()
+                                .text_size(px(Metrics::FONT_CAPTION))
                                 .text_color(colors.text_muted)
                                 .child("Showing the previous successful response below."),
                         )
@@ -660,47 +666,23 @@ fn mode_tab(
     label: &'static str,
     target: ResponseViewMode,
     current: ResponseViewMode,
+    colors: &SurfaceColors,
     cx: &mut Context<super::app::CurlForgeApp>,
 ) -> impl IntoElement {
     let active = target == current;
-    Button::new(id)
-        .xsmall()
-        .when(active, |b| b.secondary())
-        .when(!active, |b| b.ghost())
-        .label(label)
-        .on_click(cx.listener(move |this, _, window, cx| {
-            this.set_response_view_mode(target, window, cx);
-        }))
+    segmented_tab(id, label, active, colors).on_click(cx.listener(move |this, _, window, cx| {
+        this.set_response_view_mode(target, window, cx);
+    }))
 }
 
 fn render_idle_empty(colors: &SurfaceColors) -> gpui_kit::AnyElement {
-    div()
-        .flex_1()
-        .p(px(16.0))
-        .flex()
-        .flex_col()
-        .items_center()
-        .justify_center()
-        .gap(px(6.0))
-        .child(
-            Icon::new(LucideIcon::Send)
-                .size(px(18.0))
-                .text_color(colors.text_muted),
-        )
-        .child(
-            div()
-                .text_sm()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(colors.text_secondary)
-                .child("Request not sent yet"),
-        )
-        .child(
-            div()
-                .text_xs()
-                .text_color(colors.text_muted)
-                .child("Press Send or Ctrl+Enter to execute the cURL command via system curl."),
-        )
-        .into_any_element()
+    empty_state(
+        LucideIcon::Send,
+        "Request not sent yet",
+        "Press Send or Ctrl+Enter to execute the cURL command via system curl.",
+        colors,
+    )
+    .into_any_element()
 }
 
 fn render_loading_empty(
@@ -708,40 +690,24 @@ fn render_loading_empty(
     elapsed: Duration,
     cx: &mut Context<super::app::CurlForgeApp>,
 ) -> gpui_kit::AnyElement {
-    div()
-        .flex_1()
-        .p(px(16.0))
-        .flex()
-        .flex_col()
-        .items_center()
-        .justify_center()
-        .gap(px(8.0))
-        .child(
-            Icon::new(LucideIcon::LoaderCircle)
-                .size(px(20.0))
-                .text_color(colors.accent),
-        )
-        .child(
-            div()
-                .text_sm()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(colors.text_primary)
-                .child(format!(
-                    "Sending request… ({})",
-                    format_duration_display(elapsed)
-                )),
-        )
-        .child(
+    loading_state(
+        format!("Sending request… ({})", format_duration_display(elapsed)),
+        "Waiting for response from the server.",
+        colors,
+    )
+    .child(
+        div().pt(px(Metrics::SPACE_2)).child(
             Button::new("resp-loading-cancel")
-                .secondary()
-                .xsmall()
+                .danger()
+                .h(px(Metrics::PRIMARY_BTN_H))
                 .icon(LucideIcon::Square)
-                .label("Cancel")
+                .label("Cancel request")
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.cancel_active_request(cx);
                 })),
-        )
-        .into_any_element()
+        ),
+    )
+    .into_any_element()
 }
 
 fn render_pretty_body(
@@ -864,24 +830,24 @@ fn render_tree_body(
                 .bg(colors.editor_bg)
                 .child(
                     div()
-                        .h(px(28.0))
+                        .h(px(36.0))
                         .flex_none()
-                        .px(px(10.0))
+                        .px(px(Metrics::SPACE_3))
                         .border_b_1()
-                        .border_color(colors.border)
+                        .border_color(colors.separator)
                         .flex()
                         .items_center()
                         .justify_between()
                         .child(
                             div()
-                                .text_xs()
-                                .text_color(colors.text_muted)
+                                .text_size(px(Metrics::FONT_CAPTION))
+                                .text_color(colors.text_secondary)
                                 .child(format!("{row_count} visible nodes")),
                         )
                         .child(
                             Button::new("tree-collapse-all")
                                 .ghost()
-                                .xsmall()
+                                .h(px(Metrics::CONTROL_H))
                                 .label("Collapse all")
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.collapse_response_tree(req_for_collapse.clone(), cx);
@@ -930,10 +896,10 @@ fn render_tree_body(
 
                                     div()
                                         .id(("tree-row", idx))
-                                        .h(px(24.0))
+                                        .h(px(Metrics::RESPONSE_TREE_ROW_H))
                                         .w_full()
                                         .pl(px(indent_px))
-                                        .pr(px(8.0))
+                                        .pr(px(Metrics::SPACE_2))
                                         .flex()
                                         .items_center()
                                         .justify_between()
@@ -953,12 +919,12 @@ fn render_tree_body(
                                             div()
                                                 .flex()
                                                 .items_center()
-                                                .gap(px(4.0))
+                                                .gap(px(6.0))
                                                 .min_w_0()
                                                 .flex_1()
                                                 .child(
                                                     div()
-                                                        .w(px(14.0))
+                                                        .w(px(18.0))
                                                         .flex_none()
                                                         .flex()
                                                         .items_center()
@@ -970,39 +936,41 @@ fn render_tree_body(
                                                                 } else {
                                                                     LucideIcon::ChevronRight
                                                                 })
-                                                                .size(px(12.0))
+                                                                .size(px(15.0))
                                                                 .text_color(text_secondary),
                                                             )
                                                         }),
                                                 )
                                                 .child(
                                                     div()
-                                                        .text_xs()
+                                                        .text_size(px(Metrics::FONT_SECONDARY))
                                                         .font_weight(FontWeight::MEDIUM)
                                                         .text_color(label_color)
                                                         .child(row.label.clone()),
                                                 )
                                                 .child(
                                                     div()
-                                                        .text_xs()
+                                                        .text_size(px(Metrics::FONT_SECONDARY))
                                                         .text_color(value_color)
                                                         .truncate()
                                                         .child(row.value_preview.clone()),
                                                 ),
                                         )
                                         .child(
-                                            Button::new(("tree-copy", idx))
-                                                .ghost()
-                                                .xsmall()
-                                                .icon(IconName::Copy)
-                                                .tooltip("Copy value")
-                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                            icon_button(
+                                                ("tree-copy", idx),
+                                                IconName::Copy,
+                                                "Copy value",
+                                            )
+                                            .on_click(
+                                                cx.listener(move |this, _, _, cx| {
                                                     this.copy_response_tree_value(
                                                         req_for_copy.clone(),
                                                         node_id,
                                                         cx,
                                                     );
-                                                })),
+                                                }),
+                                            ),
                                         )
                                 })
                                 .collect()
@@ -1148,16 +1116,16 @@ fn render_headers_body(
                         ),
                 )
                 .child(
-                    Button::new(("copy-header-val", idx))
-                        .ghost()
-                        .xsmall()
-                        .icon(IconName::Copy)
-                        .tooltip("Copy header value")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(value_to_copy.clone()));
-                            this.set_status("Header value copied.", cx);
-                            cx.notify();
-                        })),
+                    icon_button(
+                        ("copy-header-val", idx),
+                        IconName::Copy,
+                        "Copy header value",
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(value_to_copy.clone()));
+                        this.set_status("Header value copied.", cx);
+                        cx.notify();
+                    })),
                 )
         }))
         .into_any_element()
@@ -1180,28 +1148,13 @@ fn render_message_state(
     title: &str,
     subtitle: &str,
 ) -> gpui_kit::AnyElement {
-    div()
-        .flex_1()
-        .p(px(16.0))
-        .flex()
-        .flex_col()
-        .items_center()
-        .justify_center()
-        .gap(px(4.0))
-        .child(
-            div()
-                .text_sm()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(colors.text_secondary)
-                .child(title.to_string()),
-        )
-        .child(
-            div()
-                .text_xs()
-                .text_color(colors.text_muted)
-                .child(subtitle.to_string()),
-        )
-        .into_any_element()
+    empty_state(
+        LucideIcon::Info,
+        title.to_string(),
+        subtitle.to_string(),
+        colors,
+    )
+    .into_any_element()
 }
 
 fn status_color(code: u16, colors: &SurfaceColors) -> gpui_kit::Hsla {

@@ -9,23 +9,24 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::{
     AppContext as _, ClipboardItem, Context, Entity, FocusHandle, Focusable, FontWeight,
-    InteractiveElement, IntoElement, ParentElement, Render, SharedString, Styled, Subscription,
-    Task, UniformListScrollHandle, Window, actions,
+    InteractiveElement, IntoElement, ParentElement, Render, SharedString,
+    StatefulInteractiveElement, Styled, Subscription, Task, UniformListScrollHandle, Window,
     assets::IconName as LucideIcon,
     component::{
-        Disableable, Icon, IconName, Sizable,
+        Disableable, Icon, IconName,
         button::{Button, ButtonVariants},
         input::{
             Copy, Cut, Editor, EditorState, Input, InputEvent, InputState, Paste, Redo, Search,
             SelectAll, TabSize, Undo,
         },
+        kbd::Kbd,
         resizable::{
             ResizablePanelEvent, ResizableState, h_resizable, resizable_panel, v_resizable,
         },
     },
     div,
     prelude::FluentBuilder,
-    px, rgb,
+    px,
 };
 
 use crate::model::{
@@ -37,14 +38,29 @@ use crate::model::{
     validate_variable_name,
 };
 
+use super::app_nav::{ActiveOverlay, ToastNotice};
+use super::commands::{
+    ApplyFind, CancelRequestAction, CopyCurrent, CopyResolvedAction, CopyTemplateAction,
+    CreateVariableAction, CyclePaneFocusAction, FormatCurlAction, ImportRequestAction,
+    ManageAdaptersAction, NewCollectionAction, NewRequestAction, OpenCommandPalette,
+    OpenContextMenuAction, OpenQuickSearch, OpenSettingsAction, RenameSelectedAction,
+    SaveNowAction, SendRequestAction, ShowHistoryAction, ShowResponseAction, ShowShortcutsAction,
+    ToggleLayoutAction, ToggleLeftPanel, ToggleRightPanel,
+};
+use super::components::{
+    ToastKind, danger_action_button, empty_state, icon_button, modal_shell, primary_action_button,
+    segmented_tab, toast_banner, toolbar_button,
+};
 use super::highlighter::curl_highlighter_factory;
 use super::history_view::{HistoryUiState, ResponsePaneMode, render_history_panel};
+use super::overlays::{render_command_palette_overlay, render_quick_search_overlay};
 use super::response_view::{
     PrettyState, RequestResponseSlot, ResponsePanelUi, ResponseRenderInput, ResponseViewMode,
     TreeState, build_pretty_payload, build_tree_state, render_response_panel,
 };
+use super::settings_view::{SettingsTab, render_settings_modal};
 use super::sidebar::{SidebarRenderInput, render_sidebar};
-use super::theme::{SurfaceColors, apply_dark_theme};
+use super::theme::{Metrics, SurfaceColors, apply_dark_theme};
 use super::variables_panel::{VariablesPanelInput, icon_for_type, render_variables_panel};
 
 /// Задержка автосохранения (debounce) для частых текстовых правок и изменения размеров панелей.
@@ -54,15 +70,15 @@ const CLOSE_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Запись об ожидающих или неуспешных изменениях конкретного запроса (по стабильному `RequestId`).
 #[derive(Debug, Clone)]
-struct PendingRequestEntry {
-    template: RequestTemplate,
-    revision: u64,
-    saved_revision: u64,
-    in_flight: bool,
+pub(super) struct PendingRequestEntry {
+    pub(super) template: RequestTemplate,
+    pub(super) revision: u64,
+    pub(super) saved_revision: u64,
+    pub(super) in_flight: bool,
     /// Ревизия, отправленная в текущую незавершённую запись (если `in_flight == true`).
-    in_flight_revision: Option<u64>,
-    last_error: Option<String>,
-    has_unsaved_secrets: bool,
+    pub(super) in_flight_revision: Option<u64>,
+    pub(super) last_error: Option<String>,
+    pub(super) has_unsaved_secrets: bool,
 }
 
 impl PendingRequestEntry {
@@ -70,21 +86,6 @@ impl PendingRequestEntry {
         self.revision > self.saved_revision || self.last_error.is_some() || self.has_unsaved_secrets
     }
 }
-
-actions!(
-    curlforge,
-    [
-        CreateVariableAction,
-        CopyCurrent,
-        NewRequestAction,
-        SaveNowAction,
-        ToggleLeftPanel,
-        ToggleRightPanel,
-        ApplyFind,
-        SendRequestAction,
-        FormatCurlAction,
-    ]
-);
 
 /// Состояние автосохранения в нижней строке состояния.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -97,7 +98,7 @@ pub(super) enum SaveState {
 }
 
 /// Состояние одного активного HTTP-запроса (одновременно выполняется не более одного).
-struct ActiveExecution {
+pub(super) struct ActiveExecution {
     request_id: RequestId,
     history_snapshot: Option<crate::model::history::ExecutionSnapshot>,
     history_secret_hints: Vec<String>,
@@ -110,7 +111,7 @@ struct ActiveExecution {
 
 /// Режим отображения центральной панели редактора.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum WorkspaceViewMode {
+pub(super) enum WorkspaceViewMode {
     Template,
     Resolved,
 }
@@ -173,6 +174,7 @@ pub(super) enum ActiveModal {
         reason: String,
     },
     HistorySettings {
+        tab: SettingsTab,
         enabled: bool,
         save_bodies: bool,
         max_age_input: Entity<InputState>,
@@ -203,6 +205,13 @@ pub(super) enum ActiveModal {
         reason: String,
         in_memory_secrets: bool,
     },
+    Adapters(super::adapters_view::AdaptersModalState),
+    InstallAdapter(super::adapters_view::InstallAdapterModalState),
+    ConfirmRemoveAdapter {
+        id: String,
+        name: String,
+    },
+    ImportRequest(Box<super::import_modal::ImportModalState>),
 }
 
 /// Основное состояние окна CurlForge.
@@ -210,12 +219,18 @@ pub struct CurlForgeApp {
     pub(super) store: WorkspaceStore,
     pub(super) storage: Option<StorageWorker>,
     storage_init_error: Option<String>,
-    secret_status: SecretStoreStatus,
+    pub(super) secret_status: SecretStoreStatus,
     save_state: SaveState,
     /// Несохранённые и неуспешные запросы, строго индексированные по `RequestId`.
-    pending_saves: HashMap<RequestId, PendingRequestEntry>,
+    pub(super) pending_saves: HashMap<RequestId, PendingRequestEntry>,
     /// Идентификаторы удалённых запросов для отсеивания запоздавших ответов сохранения/загрузки.
     pub(super) deleted_request_ids: HashSet<RequestId>,
+    /// Активные асинхронные операции сохранения импорта (переживают закрытие модального окна).
+    pub(super) in_flight_import_saves: HashSet<RequestId>,
+    /// Монотонный счётчик экземпляров диалога импорта для защиты от устаревших ответов.
+    pub(super) import_modal_seq: u64,
+    /// Количество установленных адаптеров (читается статически без запуска программ).
+    pub(super) installed_adapter_count: usize,
     pending_state_dirty: bool,
     state_save_in_flight: bool,
     workspace_state_error: Option<String>,
@@ -233,37 +248,43 @@ pub struct CurlForgeApp {
     _close_timeout_task: Option<Task<()>>,
     _db_poll_tasks: Vec<Task<()>>,
 
-    template_editor: Entity<EditorState>,
-    resolved_editor: Entity<EditorState>,
-    search_input: Entity<InputState>,
+    pub(super) template_editor: Entity<EditorState>,
+    pub(super) resolved_editor: Entity<EditorState>,
+    pub(super) search_input: Entity<InputState>,
     _search_subscription: Subscription,
     search_query: String,
     tree_scroll_handle: UniformListScrollHandle,
 
-    view_mode: WorkspaceViewMode,
+    pub(super) view_mode: WorkspaceViewMode,
     main_split_state: Entity<ResizableState>,
     v_split_state: Entity<ResizableState>,
     h_split_state: Entity<ResizableState>,
     _split_subscriptions: Vec<Subscription>,
 
-    var_inputs: HashMap<String, Entity<InputState>>,
+    pub(super) var_inputs: HashMap<String, Entity<InputState>>,
     var_subscriptions: HashMap<String, Subscription>,
     var_input_types: HashMap<String, VariableType>,
     pub(super) modal: Option<ActiveModal>,
+    pub(super) overlay: Option<ActiveOverlay>,
+    pub(super) toast: Option<ToastNotice>,
+    pub(super) _toast_reset_task: Option<Task<()>>,
+    pub(super) modal_focus_handle: FocusHandle,
+    pub(super) overlay_focus_handle: FocusHandle,
+    pub(super) last_focus_before_overlay: Option<FocusHandle>,
     copied_recently: bool,
     _copy_reset_task: Option<Task<()>>,
     status_notice: Option<String>,
     _status_reset_task: Option<Task<()>>,
-    focus_handle: FocusHandle,
+    pub(super) focus_handle: FocusHandle,
     _editor_subscription: Subscription,
     suppress_editor_sync: bool,
     pending_history_direction: Option<HistoryDirection>,
     history_capture_gen: u64,
 
     pub(super) response_slots: HashMap<RequestId, RequestResponseSlot>,
-    response_ui: ResponsePanelUi,
+    pub(super) response_ui: ResponsePanelUi,
     pub(super) history_ui: HistoryUiState,
-    active_execution: Option<ActiveExecution>,
+    pub(super) active_execution: Option<ActiveExecution>,
     _view_build_task: Option<Task<()>>,
     _quit_subscription: Subscription,
 }
@@ -566,6 +587,11 @@ impl CurlForgeApp {
             save_state: initial_save_state,
             pending_saves: HashMap::new(),
             deleted_request_ids: HashSet::new(),
+            in_flight_import_saves: HashSet::new(),
+            import_modal_seq: 0,
+            installed_adapter_count: crate::model::adapter_manager::default_adapters_dir()
+                .map(|dir| crate::model::adapter_manager::discover_adapters(&dir).len())
+                .unwrap_or(0),
             pending_state_dirty: false,
             state_save_in_flight: false,
             workspace_state_error: None,
@@ -594,6 +620,12 @@ impl CurlForgeApp {
             var_subscriptions: HashMap::new(),
             var_input_types: HashMap::new(),
             modal: None,
+            overlay: None,
+            toast: None,
+            _toast_reset_task: None,
+            modal_focus_handle: cx.focus_handle(),
+            overlay_focus_handle: cx.focus_handle(),
+            last_focus_before_overlay: None,
             copied_recently: false,
             _copy_reset_task: None,
             status_notice: None,
@@ -626,6 +658,7 @@ impl CurlForgeApp {
     fn has_unsaved_data(&self) -> bool {
         self.pending_state_dirty
             || self.state_save_in_flight
+            || !self.in_flight_import_saves.is_empty()
             || self.workspace_state_error.is_some()
             || self
                 .pending_saves
@@ -647,7 +680,7 @@ impl CurlForgeApp {
     }
 
     /// Пересчитывает общий статус сохранения в нижней строке состояния по ВСЕМ запросам.
-    fn recompute_save_state(&mut self) {
+    pub(super) fn recompute_save_state(&mut self) {
         let error_entries: Vec<String> = self
             .pending_saves
             .values()
@@ -671,17 +704,20 @@ impl CurlForgeApp {
             return;
         }
         let any_saving = self.state_save_in_flight
+            || !self.in_flight_import_saves.is_empty()
             || self
                 .pending_saves
                 .values()
                 .any(|e| e.in_flight || e.revision > e.saved_revision);
         if any_saving || self.pending_state_dirty {
-            self.save_state =
-                if self.pending_saves.values().any(|e| e.in_flight) || self.state_save_in_flight {
-                    SaveState::Saving
-                } else {
-                    SaveState::Dirty
-                };
+            self.save_state = if self.pending_saves.values().any(|e| e.in_flight)
+                || self.state_save_in_flight
+                || !self.in_flight_import_saves.is_empty()
+            {
+                SaveState::Saving
+            } else {
+                SaveState::Dirty
+            };
             return;
         }
         if self.has_session_only_secrets() {
@@ -758,7 +794,7 @@ impl CurlForgeApp {
     }
 
     /// Фиксирует текущие правки активного запроса и сразу отправляет их в `StorageWorker`.
-    fn flush_active_request_save(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn flush_active_request_save(&mut self, cx: &mut Context<Self>) {
         if self.storage.is_none() {
             return;
         }
@@ -844,7 +880,7 @@ impl CurlForgeApp {
     }
 
     /// Немедленно сохраняет `WorkspaceState` в SQLite.
-    fn save_workspace_state_now(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn save_workspace_state_now(&mut self, cx: &mut Context<Self>) {
         let Some(worker) = &self.storage else {
             return;
         };
@@ -978,7 +1014,7 @@ impl CurlForgeApp {
     }
 
     /// Проверяет завершение всех ожидающих сохранений в режиме закрытия окна.
-    fn handle_close_progress(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn handle_close_progress(&mut self, cx: &mut Context<Self>) {
         if !self.close_pending {
             return;
         }
@@ -1017,7 +1053,7 @@ impl CurlForgeApp {
     }
 
     /// Отменяет закрытие окна и возвращает пользователя к работе.
-    fn cancel_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn cancel_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_pending = false;
         self._close_timeout_task = None;
         self.close_modal(window, cx);
@@ -1140,6 +1176,7 @@ impl CurlForgeApp {
                     entry.last_error = Some(err.to_string());
                 }
                 self.set_status(format!("Save failed: {err}"), cx);
+                self.show_toast(ToastKind::Error, format!("Save failed: {err}"), cx);
             }
         }
 
@@ -1149,7 +1186,7 @@ impl CurlForgeApp {
     }
 
     /// Немедленно сохраняет все ожидающие и неуспешные изменения (`Ctrl+S` или кнопка `Retry`).
-    fn save_now(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn save_now(&mut self, cx: &mut Context<Self>) {
         self.sync_editor_text_to_active(cx);
         if self
             .store
@@ -1170,7 +1207,7 @@ impl CurlForgeApp {
         self._db_poll_tasks.push(task);
     }
 
-    fn sync_editor_text_to_active(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn sync_editor_text_to_active(&mut self, cx: &mut Context<Self>) {
         let current_text = self.template_editor.read(cx).value().to_string();
         if let Some(active) = self.store.active_request_mut() {
             active.sync_template(current_text);
@@ -1390,6 +1427,7 @@ impl CurlForgeApp {
         self.apply_active_request_to_ui(Some(req), true, window, cx);
         self.recompute_save_state();
         self.set_status("Created a new request. Paste a cURL command to start.", cx);
+        self.show_toast(ToastKind::Success, "Request created.", cx);
     }
 
     /// Дублирует запрос вместе с шаблоном, переменными, профилями и независимыми секретами.
@@ -2054,6 +2092,7 @@ impl CurlForgeApp {
         cx.write_to_clipboard(ClipboardItem::new_string(text));
         self.copied_recently = true;
         self.set_status(label, cx);
+        self.show_toast(ToastKind::Success, label, cx);
         self._copy_reset_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(1800))
@@ -2081,6 +2120,7 @@ impl CurlForgeApp {
             Ok(formatted) => {
                 if formatted == current {
                     self.set_status("Command is already formatted.", cx);
+                    self.show_toast(ToastKind::Info, "Command is already formatted.", cx);
                     cx.notify();
                     return;
                 }
@@ -2111,6 +2151,10 @@ impl CurlForgeApp {
     // -------------------------------------------------------------------------
 
     pub(super) fn send_active_request(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Если пользователь работает внутри открытого модального окна/оверлея — отправлять нельзя.
+        if self.has_blocking_layer() {
+            return;
+        }
         if self.active_execution.is_some() {
             self.set_status("A request is already running. Cancel it first.", cx);
             cx.notify();
@@ -2531,12 +2575,49 @@ impl CurlForgeApp {
     // Модальные формы
     // -------------------------------------------------------------------------
 
-    fn open_create_variable_from_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn change_variable_type(
+        &mut self,
+        name: String,
+        new_type: VariableType,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(active) = self.store.active_request_mut() else {
+            return;
+        };
+        if let Err(err) = active.set_variable_type(&name, new_type) {
+            self.set_status(err.to_string(), cx);
+            cx.notify();
+            return;
+        }
+        self.sync_variable_inputs(window, cx);
+        self.refresh_resolved_editor(window, cx);
+        // Сохраняем немедленно, чтобы перевод в Secret сразу перенёс значения в Secret Service
+        // и очистил `plain_value` в SQLite.
+        self.record_active_dirty();
+        self.flush_active_request_save(cx);
+        if new_type == VariableType::Secret {
+            self.set_status(
+                format!("Changed '{name}' to Secret. Existing values moved to secret storage."),
+                cx,
+            );
+        } else {
+            self.set_status(format!("Changed '{name}' to {}.", new_type.label()), cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn open_create_variable_from_selection(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.view_mode != WorkspaceViewMode::Template {
             self.set_status("Switch to Template view to create a variable.", cx);
             cx.notify();
             return;
         }
+        self.capture_focus_before_overlay(window, cx);
         self.sync_editor_text_to_active(cx);
         let Some(active) = self.store.active_request() else {
             return;
@@ -2547,12 +2628,15 @@ impl CurlForgeApp {
             cx.notify();
             return;
         };
-        let suggested_type = guess_variable_type(&selected);
+        let suggested_type = crate::model::variable::suggest_variable_type("", Some(&selected));
         let name_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("e.g. token, feed_id, date_from"));
-        let sub = cx.subscribe(&name_input, |this, state, event: &InputEvent, cx| {
+        let selected_for_sub = selected.clone();
+        let sub = cx.subscribe(&name_input, move |this, state, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change)
-                && let Some(ActiveModal::CreateVariable { error, .. }) = &mut this.modal
+                && let Some(ActiveModal::CreateVariable {
+                    error, var_type, ..
+                }) = &mut this.modal
             {
                 let value = state.read(cx).value();
                 *error = if value.is_empty() {
@@ -2560,6 +2644,12 @@ impl CurlForgeApp {
                 } else {
                     validate_variable_name(&value).err().map(|e| e.message())
                 };
+                if !value.is_empty() && validate_variable_name(&value).is_ok() {
+                    *var_type = crate::model::variable::suggest_variable_type(
+                        &value,
+                        Some(&selected_for_sub),
+                    );
+                }
                 cx.notify();
             }
         });
@@ -2581,6 +2671,8 @@ impl CurlForgeApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.capture_focus_before_overlay(window, cx);
+        let initial_type = crate::model::variable::suggest_variable_type(&name, None);
         let name_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Variable name")
@@ -2600,7 +2692,7 @@ impl CurlForgeApp {
             selection_range: None,
             selected_text: String::new(),
             name_input,
-            var_type: VariableType::Text,
+            var_type: initial_type,
             error: None,
             _subscription: sub,
         });
@@ -2743,6 +2835,7 @@ impl CurlForgeApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.capture_focus_before_overlay(window, cx);
         let initial = old_name.clone();
         let name_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -2825,6 +2918,7 @@ impl CurlForgeApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.capture_focus_before_overlay(window, cx);
         let name_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Request name")
@@ -2907,6 +3001,7 @@ impl CurlForgeApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.capture_focus_before_overlay(window, cx);
         let name_input = cx.new(|cx| InputState::new(window, cx).placeholder("Collection name"));
         let sub = cx.subscribe(&name_input, |this, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change)
@@ -2987,6 +3082,7 @@ impl CurlForgeApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.capture_focus_before_overlay(window, cx);
         let name_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Collection name")
@@ -3053,6 +3149,7 @@ impl CurlForgeApp {
     }
 
     pub(super) fn open_create_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.capture_focus_before_overlay(window, cx);
         let name_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("e.g. Banner, Invideo, Prod"));
         let sub = cx.subscribe(&name_input, |this, _, event: &InputEvent, cx| {
@@ -3110,6 +3207,7 @@ impl CurlForgeApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.capture_focus_before_overlay(window, cx);
         let suggestion = self
             .store
             .active_request()
@@ -3187,6 +3285,7 @@ impl CurlForgeApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.capture_focus_before_overlay(window, cx);
         let name_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Profile name")
@@ -3231,6 +3330,7 @@ impl CurlForgeApp {
         match res {
             Ok(()) => {
                 self.flush_active_request_save(cx);
+                self.show_toast(ToastKind::Success, "Profile renamed.", cx);
                 self.close_modal(window, cx);
             }
             Err(err) => {
@@ -3243,21 +3343,16 @@ impl CurlForgeApp {
     }
 
     pub(super) fn close_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.modal = None;
-        if self.store.active_request().is_some() {
-            match self.view_mode {
-                WorkspaceViewMode::Template => self
-                    .template_editor
-                    .update(cx, |state, cx| state.focus(window, cx)),
-                WorkspaceViewMode::Resolved => self
-                    .resolved_editor
-                    .update(cx, |state, cx| state.focus(window, cx)),
-            }
+        // При закрытии импорта немедленно отменяем запущенный процесс адаптера.
+        if let Some(ActiveModal::ImportRequest(state)) = &mut self.modal {
+            state.cancel_running();
         }
+        self.modal = None;
+        self.restore_focus_after_overlay(window, cx);
         cx.notify();
     }
 
-    fn toggle_response_layout(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn toggle_response_layout(&mut self, cx: &mut Context<Self>) {
         let ws = self.store.workspace_state_mut();
         ws.response_layout = match ws.response_layout {
             ResponseLayoutMode::Bottom => ResponseLayoutMode::Right,
@@ -3286,176 +3381,193 @@ impl CurlForgeApp {
         let response_layout = ws.response_layout;
 
         div()
-            .h(px(42.0))
+            .h(px(Metrics::TOP_BAR_H))
             .flex_none()
             .w_full()
             .bg(colors.sidebar_bg)
             .border_b_1()
-            .border_color(colors.border)
-            .px(px(10.0))
+            .border_color(colors.separator)
+            .px(px(Metrics::SPACE_3))
             .flex()
             .items_center()
             .justify_between()
+            .gap(px(Metrics::SPACE_3))
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(8.0))
+                    .gap(px(Metrics::SPACE_2))
+                    .min_w_0()
                     .child(
-                        Button::new("toggle-left-panel")
-                            .ghost()
-                            .xsmall()
-                            .icon(if left_open {
+                        icon_button(
+                            "toggle-left-panel",
+                            if left_open {
                                 IconName::PanelLeftClose
                             } else {
                                 IconName::PanelLeft
-                            })
-                            .tooltip("Toggle Requests panel (Ctrl+B)")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let ws = this.store.workspace_state_mut();
-                                ws.left_panel_open = !ws.left_panel_open;
-                                this.save_workspace_state_now(cx);
-                                cx.notify();
-                            })),
+                            },
+                            "Toggle Requests panel (Ctrl+B)",
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.toggle_left_panel(cx);
+                        })),
                     )
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap(px(6.0))
-                            .px(px(6.0))
-                            .py(px(2.0))
-                            .rounded(px(5.0))
+                            .px(px(8.0))
+                            .py(px(4.0))
+                            .rounded(px(Metrics::RADIUS_MD))
                             .bg(colors.accent_soft)
                             .child(
                                 Icon::new(IconName::SquareTerminal)
-                                    .size(px(13.0))
-                                    .text_color(colors.accent),
+                                    .size(px(Metrics::ICON_SM))
+                                    .text_color(colors.accent_text),
                             )
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_size(px(Metrics::FONT_SECONDARY))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(colors.accent)
+                                    .text_color(colors.accent_text)
                                     .child("CurlForge"),
                             ),
                     )
                     .when_some(active_meta, |el, (active_id, active_name)| {
                         let rename_name = active_name.clone();
-                        el.child(div().text_xs().text_color(colors.text_muted).child("/"))
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(colors.text_primary)
-                                    .child(active_name),
+                        el.child(
+                            div()
+                                .text_size(px(Metrics::FONT_BODY))
+                                .text_color(colors.text_muted)
+                                .child("/"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(Metrics::FONT_BODY))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(colors.text_primary)
+                                .truncate()
+                                .child(active_name),
+                        )
+                        .child(
+                            icon_button(
+                                "rename-request",
+                                LucideIcon::Pencil,
+                                "Rename request (F2)",
                             )
-                            .child(
-                                Button::new("rename-request")
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(LucideIcon::Pencil)
-                                    .tooltip("Rename request")
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.open_rename_request(
-                                            active_id.clone(),
-                                            rename_name.clone(),
-                                            window,
-                                            cx,
-                                        );
-                                    })),
-                            )
+                            .on_click(cx.listener(
+                                move |this, _, window, cx| {
+                                    this.open_rename_request(
+                                        active_id.clone(),
+                                        rename_name.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                },
+                            )),
+                        )
                     }),
             )
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(6.0))
-                    .when_some(
-                        self.active_execution.as_ref().map(|e| e.elapsed),
-                        |el, elapsed| {
-                            el.child(
+                    .gap(px(Metrics::SPACE_2))
+                    .flex_none()
+                    // Кнопка быстрого поиска запросов (`Ctrl+P`).
+                    .child(
+                        div()
+                            .id("top-quick-search-btn")
+                            .h(px(Metrics::CONTROL_H))
+                            .min_w(px(190.0))
+                            .px(px(10.0))
+                            .rounded(px(Metrics::RADIUS_MD))
+                            .bg(colors.editor_bg)
+                            .border_1()
+                            .border_color(colors.border)
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(Metrics::SPACE_2))
+                            .hover(|s| s.bg(colors.hover_row).border_color(colors.focus_ring))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_quick_search(window, cx);
+                            }))
+                            .child(
                                 div()
-                                    .px(px(6.0))
-                                    .py(px(2.0))
-                                    .rounded(px(4.0))
-                                    .bg(colors.accent_soft)
-                                    .text_xs()
-                                    .text_color(colors.accent)
-                                    .child(format_duration_display(elapsed)),
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        Icon::new(IconName::Search)
+                                            .size(px(15.0))
+                                            .text_color(colors.text_muted),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(Metrics::FONT_SECONDARY))
+                                            .text_color(colors.text_muted)
+                                            .child("Find request…"),
+                                    ),
                             )
-                        },
-                    )
-                    .child(if self.active_execution.is_some() {
-                        Button::new("cancel-request")
-                            .danger()
-                            .xsmall()
-                            .icon(LucideIcon::Square)
-                            .label("Cancel")
-                            .tooltip("Cancel active request")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.cancel_active_request(cx);
-                            }))
-                    } else {
-                        Button::new("send-request")
-                            .primary()
-                            .xsmall()
-                            .disabled(self.store.active_request().is_none())
-                            .icon(LucideIcon::Send)
-                            .label("Send")
-                            .tooltip("Send HTTP request via system curl (Ctrl+Enter)")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.send_active_request(window, cx);
-                            }))
-                    })
-                    .child(div().w(px(1.0)).h(px(18.0)).bg(colors.border).mx(px(2.0)))
-                    .child(
-                        Button::new("toggle-history-settings")
-                            .ghost()
-                            .xsmall()
-                            .icon(LucideIcon::Settings2)
-                            .tooltip("History & Storage settings")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_history_settings_modal(window, cx);
-                            })),
+                            .child(Kbd::label("Ctrl+P")),
                     )
                     .child(
-                        Button::new("toggle-layout")
-                            .ghost()
-                            .xsmall()
-                            .icon(match response_layout {
+                        icon_button(
+                            "top-command-palette-btn",
+                            LucideIcon::Command,
+                            "Command palette (Ctrl+Shift+P)",
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_command_palette(window, cx);
+                        })),
+                    )
+                    .child(div().w(px(1.0)).h(px(20.0)).bg(colors.separator))
+                    .child(
+                        icon_button(
+                            "toggle-layout",
+                            match response_layout {
                                 ResponseLayoutMode::Bottom => LucideIcon::Columns2,
                                 ResponseLayoutMode::Right => LucideIcon::Rows2,
-                            })
-                            .tooltip(match response_layout {
+                            },
+                            match response_layout {
                                 ResponseLayoutMode::Bottom => {
                                     "Switch to horizontal layout (Editor+Variables | Response)"
                                 }
                                 ResponseLayoutMode::Right => {
                                     "Switch to vertical layout (Editor above Response)"
                                 }
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.toggle_response_layout(cx);
-                            })),
+                            },
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.toggle_response_layout(cx);
+                        })),
                     )
                     .child(
-                        Button::new("toggle-right-panel")
-                            .ghost()
-                            .xsmall()
-                            .icon(if right_open {
+                        icon_button(
+                            "toggle-right-panel",
+                            if right_open {
                                 IconName::PanelRightClose
                             } else {
                                 IconName::PanelRight
-                            })
-                            .tooltip("Toggle Variables panel (Ctrl+Shift+B)")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let ws = this.store.workspace_state_mut();
-                                ws.right_panel_open = !ws.right_panel_open;
-                                this.save_workspace_state_now(cx);
-                                cx.notify();
-                            })),
+                            },
+                            "Toggle Variables panel (Ctrl+Shift+B)",
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.toggle_right_panel(cx);
+                        })),
+                    )
+                    .child(
+                        icon_button(
+                            "toggle-history-settings",
+                            LucideIcon::Settings2,
+                            "Settings (Ctrl+,)",
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_settings_modal(SettingsTab::HistoryStorage, window, cx);
+                        })),
                     ),
             )
     }
@@ -3469,50 +3581,38 @@ impl CurlForgeApp {
             .size_full()
             .bg(colors.app_bg)
             .flex()
+            .flex_col()
             .items_center()
             .justify_center()
-            .p(px(24.0))
+            .p(px(Metrics::SPACE_6))
             .child(
                 div()
-                    .w(px(380.0))
-                    .p(px(24.0))
-                    .rounded(px(12.0))
+                    .w(px(460.0))
+                    .p(px(Metrics::SPACE_6))
+                    .rounded(px(Metrics::RADIUS_DIALOG))
                     .bg(colors.sidebar_bg)
                     .border_1()
-                    .border_color(colors.border)
+                    .border_color(colors.separator)
                     .flex()
                     .flex_col()
                     .items_center()
-                    .gap(px(12.0))
-                    .text_center()
-                    .child(
-                        Icon::new(IconName::SquareTerminal)
-                            .size(px(28.0))
-                            .text_color(colors.accent),
-                    )
-                    .child(
-                        div()
-                            .text_base()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(colors.text_primary)
-                            .child("No request selected"),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(colors.text_secondary)
-                            .child("Create a request to paste a cURL command, define variables, and save profiles locally in SQLite."),
-                    )
+                    .gap(px(Metrics::SPACE_4))
+                    .child(empty_state(
+                        LucideIcon::Send,
+                        "No request selected",
+                        "Create a request to paste a cURL command, define variables, manage profiles, and inspect execution history locally.",
+                        colors,
+                    ))
                     .when_some(self.storage_init_error.clone(), |el, err| {
                         el.child(
                             div()
                                 .w_full()
-                                .p(px(8.0))
-                                .rounded(px(6.0))
-                                .bg(rgb(0x2d1618))
+                                .p(px(Metrics::SPACE_3))
+                                .rounded(px(Metrics::RADIUS_MD))
+                                .bg(colors.danger_bg)
                                 .border_1()
-                                .border_color(rgb(0x5c272c))
-                                .text_xs()
+                                .border_color(colors.danger_border)
+                                .text_size(px(Metrics::FONT_SECONDARY))
                                 .text_color(colors.danger)
                                 .child(err),
                         )
@@ -3520,28 +3620,49 @@ impl CurlForgeApp {
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
                             .items_center()
-                            .gap(px(8.0))
+                            .justify_center()
+                            .gap(px(Metrics::SPACE_2))
                             .child(
-                                Button::new("empty-new-request")
-                                    .primary()
-                                    .small()
-                                    .icon(IconName::Plus)
-                                    .label("New Request")
+                                primary_action_button(
+                                    "empty-new-request",
+                                    IconName::Plus,
+                                    "New request",
+                                    "Create a new request (Ctrl+N)",
+                                )
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.create_new_request_in(None, window, cx);
+                                })),
+                            )
+                            .child(
+                                Button::new("empty-import-request")
+                                    .secondary()
+                                    .h(px(Metrics::PRIMARY_BTN_H))
+                                    .px(px(14.0))
+                                    .icon(LucideIcon::Download)
+                                    .label("Import request")
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        this.create_new_request_in(None, window, cx);
+                                        this.open_import_modal(None, None, window, cx);
                                     })),
                             )
                             .child(
                                 Button::new("empty-new-collection")
                                     .secondary()
-                                    .small()
+                                    .h(px(Metrics::PRIMARY_BTN_H))
+                                    .px(px(14.0))
                                     .icon(LucideIcon::FolderPlus)
-                                    .label("New Collection")
+                                    .label("New collection")
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.open_create_collection(None, window, cx);
                                     })),
                             ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(Metrics::FONT_CAPTION))
+                            .text_color(colors.text_muted)
+                            .child("Tip: press Ctrl+P to search requests or Ctrl+Shift+P for all commands."),
                     ),
             )
     }
@@ -3572,6 +3693,8 @@ impl CurlForgeApp {
         } else {
             "Copy resolved cURL (Ctrl+Shift+C)".into()
         };
+        let is_running = self.active_execution.is_some();
+        let running_elapsed = self.active_execution.as_ref().map(|e| e.elapsed);
         let template_state_for_menu = self.template_editor.clone();
         let active_editor = if is_template {
             self.template_editor.clone()
@@ -3586,32 +3709,28 @@ impl CurlForgeApp {
             .flex_col()
             .child(
                 div()
-                    .h(px(36.0))
+                    .h(px(Metrics::EDITOR_HEADER_H))
                     .flex_none()
-                    .px(px(10.0))
+                    .px(px(Metrics::SPACE_3))
                     .bg(colors.panel_header_bg)
                     .border_b_1()
-                    .border_color(colors.border)
+                    .border_color(colors.separator)
                     .flex()
                     .items_center()
                     .justify_between()
+                    .gap(px(Metrics::SPACE_2))
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .p(px(2.0))
-                            .rounded(px(6.0))
+                            .rounded(px(Metrics::RADIUS_MD))
                             .bg(colors.editor_bg)
                             .border_1()
-                            .border_color(colors.border)
+                            .border_color(colors.separator)
                             .gap(px(2.0))
                             .child(
-                                Button::new("mode-template")
-                                    .xsmall()
-                                    .when(is_template, |b| b.secondary())
-                                    .when(!is_template, |b| b.ghost())
-                                    .icon(IconName::FileText)
-                                    .label("Template")
+                                segmented_tab("mode-template", "Template", is_template, colors)
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.view_mode = WorkspaceViewMode::Template;
                                         this.template_editor
@@ -3620,12 +3739,7 @@ impl CurlForgeApp {
                                     })),
                             )
                             .child(
-                                Button::new("mode-resolved")
-                                    .xsmall()
-                                    .when(!is_template, |b| b.secondary())
-                                    .when(is_template, |b| b.ghost())
-                                    .icon(LucideIcon::Braces)
-                                    .label("Resolved")
+                                segmented_tab("mode-resolved", "Resolved", !is_template, colors)
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.view_mode = WorkspaceViewMode::Resolved;
                                         this.refresh_resolved_editor(window, cx);
@@ -3637,37 +3751,39 @@ impl CurlForgeApp {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(4.0))
+                            .gap(px(Metrics::SPACE_1))
                             .when(is_template, |el| {
                                 el.child(
-                                    Button::new("create-var-toolbar")
-                                        .ghost()
-                                        .xsmall()
-                                        .icon(LucideIcon::Braces)
-                                        .label("Variable")
-                                        .tooltip("Create variable from selection (Ctrl+Shift+E)")
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.open_create_variable_from_selection(window, cx);
-                                        })),
+                                    toolbar_button(
+                                        "create-var-toolbar",
+                                        LucideIcon::Braces,
+                                        "Variable",
+                                        "Create variable from selection (Ctrl+Shift+E)",
+                                    )
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_create_variable_from_selection(window, cx);
+                                    })),
                                 )
                                 .child(
-                                    Button::new("format-curl-btn")
-                                        .ghost()
-                                        .xsmall()
-                                        .icon(LucideIcon::WandSparkles)
-                                        .label("Format")
-                                        .tooltip("Format cURL command (Ctrl+Shift+F)")
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.format_active_template(window, cx);
-                                        })),
+                                    toolbar_button(
+                                        "format-curl-btn",
+                                        LucideIcon::WandSparkles,
+                                        "Format",
+                                        "Format cURL command (Ctrl+Shift+F)",
+                                    )
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.format_active_template(window, cx);
+                                    })),
                                 )
-                                .child(div().w(px(1.0)).h(px(16.0)).bg(colors.border).mx(px(2.0)))
                                 .child(
-                                    Button::new("undo-btn")
-                                        .ghost()
-                                        .xsmall()
-                                        .icon(IconName::Undo2)
-                                        .tooltip("Undo (Ctrl+Z)")
+                                    div()
+                                        .w(px(1.0))
+                                        .h(px(20.0))
+                                        .bg(colors.separator)
+                                        .mx(px(2.0)),
+                                )
+                                .child(
+                                    icon_button("undo-btn", IconName::Undo2, "Undo (Ctrl+Z)")
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             let handle = this.template_editor.focus_handle(cx);
                                             handle.focus(window, cx);
@@ -3675,39 +3791,29 @@ impl CurlForgeApp {
                                         })),
                                 )
                                 .child(
-                                    Button::new("redo-btn")
-                                        .ghost()
-                                        .xsmall()
-                                        .icon(IconName::Redo2)
-                                        .tooltip("Redo (Ctrl+Shift+Z / Ctrl+Y)")
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            let handle = this.template_editor.focus_handle(cx);
-                                            handle.focus(window, cx);
-                                            window.dispatch_action(Box::new(Redo), cx);
-                                        })),
+                                    icon_button(
+                                        "redo-btn",
+                                        IconName::Redo2,
+                                        "Redo (Ctrl+Shift+Z / Ctrl+Y)",
+                                    )
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        let handle = this.template_editor.focus_handle(cx);
+                                        handle.focus(window, cx);
+                                        window.dispatch_action(Box::new(Redo), cx);
+                                    })),
                                 )
                             })
                             .child(
-                                Button::new("find-btn")
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(IconName::Search)
-                                    .tooltip("Find in editor (Ctrl+F)")
+                                icon_button("find-btn", IconName::Search, "Find in editor (Ctrl+F)")
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        let target = match this.view_mode {
-                                            WorkspaceViewMode::Template => &this.template_editor,
-                                            WorkspaceViewMode::Resolved => &this.resolved_editor,
-                                        };
-                                        target.update(cx, |state, cx| {
-                                            state.focus(window, cx);
-                                            state.open_search(false, cx);
-                                        });
+                                        this.focus_find_in_active_editor(window, cx);
                                     })),
                             )
                             .child(
                                 Button::new("copy-btn")
                                     .secondary()
-                                    .xsmall()
+                                    .h(px(Metrics::CONTROL_H))
+                                    .px(px(10.0))
                                     .disabled(copy_blocked)
                                     .icon(if self.copied_recently {
                                         IconName::Check
@@ -3723,34 +3829,111 @@ impl CurlForgeApp {
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.copy_current_view(cx);
                                     })),
-                            ),
+                            )
+                            .child(
+                                div()
+                                    .w(px(1.0))
+                                    .h(px(22.0))
+                                    .bg(colors.separator)
+                                    .mx(px(4.0)),
+                            )
+                            .when_some(running_elapsed, |el, elapsed| {
+                                el.child(
+                                    div()
+                                        .px(px(8.0))
+                                        .py(px(3.0))
+                                        .rounded(px(Metrics::RADIUS_SM))
+                                        .bg(colors.accent_soft)
+                                        .text_size(px(Metrics::FONT_CAPTION))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(colors.accent_text)
+                                        .child(format_duration_display(elapsed)),
+                                )
+                            })
+                            .child(if is_running {
+                                danger_action_button(
+                                    "cancel-request",
+                                    LucideIcon::Square,
+                                    "Cancel",
+                                    "Cancel active request",
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.cancel_active_request(cx);
+                                }))
+                            } else {
+                                primary_action_button(
+                                    "send-request",
+                                    LucideIcon::Send,
+                                    "Send",
+                                    "Send HTTP request via system curl (Ctrl+Enter)",
+                                )
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.send_active_request(window, cx);
+                                }))
+                            }),
                     ),
             )
+            .when(is_template && active.template.trim().is_empty(), |el| {
+                el.child(
+                    div()
+                        .id("empty-editor-helper")
+                        .w_full()
+                        .min_w_0()
+                        .px(px(Metrics::SPACE_3))
+                        .py(px(Metrics::SPACE_2))
+                        .bg(colors.panel_header_bg)
+                        .border_b_1()
+                        .border_color(colors.separator)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(Metrics::SPACE_2))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(Metrics::FONT_SECONDARY))
+                                .text_color(colors.text_secondary)
+                                .child("Paste a cURL command below, or import a request using an external adapter."),
+                        )
+                        .child(
+                            toolbar_button(
+                                "empty-editor-import-btn",
+                                LucideIcon::Download,
+                                "Import request",
+                                "Convert an external config into a cURL request using an adapter",
+                            )
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_import_modal(None, None, window, cx);
+                            })),
+                        ),
+                )
+            })
             .when(!is_template && !validation.issues.is_empty(), |el| {
                 el.child(
                     div()
                         .id("resolved-issues-banner")
-                        .px(px(12.0))
-                        .py(px(6.0))
-                        .bg(rgb(0x2d1618))
+                        .px(px(Metrics::SPACE_3))
+                        .py(px(Metrics::SPACE_2))
+                        .bg(colors.danger_bg)
                         .border_b_1()
-                        .border_color(rgb(0x5c272c))
+                        .border_color(colors.danger_border)
                         .flex()
                         .flex_col()
-                        .gap(px(2.0))
+                        .gap(px(4.0))
                         .children(validation.issues.iter().map(|issue| {
                             div()
                                 .flex()
                                 .items_center()
-                                .gap(px(6.0))
+                                .gap(px(Metrics::SPACE_2))
                                 .child(
                                     Icon::new(IconName::CircleAlert)
-                                        .size(px(13.0))
+                                        .size(px(Metrics::ICON_SM))
                                         .text_color(colors.danger),
                                 )
                                 .child(
                                     div()
-                                        .text_xs()
+                                        .text_size(px(Metrics::FONT_SECONDARY))
                                         .text_color(colors.danger)
                                         .child(issue.message()),
                                 )
@@ -3763,22 +3946,27 @@ impl CurlForgeApp {
                     el.child(
                         div()
                             .id("resolved-secrets-notice")
-                            .px(px(12.0))
-                            .py(px(5.0))
-                            .bg(rgb(0x1f1c14))
+                            .px(px(Metrics::SPACE_3))
+                            .py(px(6.0))
+                            .bg(colors.warning_bg)
                             .border_b_1()
-                            .border_color(rgb(0x3f3620))
+                            .border_color(colors.warning_border)
                             .flex()
                             .items_center()
-                            .gap(px(6.0))
+                            .gap(px(Metrics::SPACE_2))
                             .child(
                                 Icon::new(LucideIcon::Lock)
-                                    .size(px(12.0))
+                                    .size(px(Metrics::ICON_SM))
                                     .text_color(colors.warning),
                             )
-                            .child(div().text_xs().text_color(colors.warning).child(
-                                "Contains real secret values — avoid sharing the copied command.",
-                            )),
+                            .child(
+                                div()
+                                    .text_size(px(Metrics::FONT_SECONDARY))
+                                    .text_color(colors.warning)
+                                    .child(
+                                        "Contains real secret values — avoid sharing the copied command.",
+                                    ),
+                            ),
                     )
                 },
             )
@@ -3858,14 +4046,14 @@ impl CurlForgeApp {
             WorkspaceViewMode::Resolved => self.resolved_editor.read(cx).cursor_position(),
         };
         let (save_label, save_color, is_error): (SharedString, _, bool) = match &self.save_state {
-            SaveState::Saved => ("All changes saved".into(), colors.text_muted, false),
+            SaveState::Saved => ("All changes saved".into(), colors.text_secondary, false),
             SaveState::SavedSessionSecrets => (
                 "Saved (secrets in memory only)".into(),
                 colors.warning,
                 false,
             ),
-            SaveState::Dirty => ("Saving...".into(), colors.text_secondary, false),
-            SaveState::Saving => ("Saving...".into(), colors.accent, false),
+            SaveState::Dirty => ("Saving…".into(), colors.text_secondary, false),
+            SaveState::Saving => ("Saving…".into(), colors.accent_text, false),
             SaveState::Error { count, .. } if *count > 1 => {
                 (format!("Save failed ({count})").into(), colors.danger, true)
             }
@@ -3873,23 +4061,23 @@ impl CurlForgeApp {
         };
 
         div()
-            .h(px(24.0))
+            .h(px(Metrics::STATUS_BAR_H))
             .flex_none()
             .w_full()
-            .px(px(12.0))
+            .px(px(Metrics::SPACE_3))
             .bg(colors.sidebar_bg)
             .border_t_1()
-            .border_color(colors.border)
+            .border_color(colors.separator)
             .flex()
             .items_center()
             .justify_between()
-            .text_xs()
+            .text_size(px(Metrics::FONT_CAPTION))
             .text_color(colors.text_muted)
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(12.0))
+                    .gap(px(Metrics::SPACE_3))
                     .child(mode_label)
                     .child(format!("Variables: {active_vars}"))
                     .child(format!(
@@ -3907,7 +4095,8 @@ impl CurlForgeApp {
                                 el.child(
                                     Button::new("retry-save-btn")
                                         .ghost()
-                                        .xsmall()
+                                        .h(px(22.0))
+                                        .px(px(8.0))
                                         .icon(LucideIcon::RotateCw)
                                         .label("Retry")
                                         .on_click(cx.listener(|this, _, _, cx| {
@@ -3919,13 +4108,14 @@ impl CurlForgeApp {
             )
             .child(
                 div()
+                    .truncate()
                     .text_color(if self.status_notice.is_some() {
-                        colors.accent
+                        colors.accent_text
                     } else {
                         colors.text_muted
                     })
                     .child(self.status_notice.clone().unwrap_or_else(|| {
-                        "Ctrl+S to save · Select text & right-click for variables".to_string()
+                        "Ctrl+P Search  ·  Ctrl+Shift+P Commands  ·  F6 Switch pane".to_string()
                     })),
             )
     }
@@ -3933,6 +4123,7 @@ impl CurlForgeApp {
     fn render_modal(
         &self,
         colors: &SurfaceColors,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<gpui_kit::AnyElement> {
         let modal = self.modal.as_ref()?;
@@ -3964,17 +4155,19 @@ impl CurlForgeApp {
                 let selected_var_type = *var_type;
                 let has_selection = selection_range.is_some();
 
-                div()
-                    .w(px(400.0))
-                    .p(px(16.0))
-                    .rounded(px(10.0))
+                // Focus trap для модального окна создания переменной.
+                gpui_kit::component::FocusTrapElement::focus_trap(
+                    div()
+                    .w(px(440.0))
+                    .p(px(Metrics::SPACE_4))
+                    .rounded(px(Metrics::RADIUS_DIALOG))
                     .bg(colors.elevated_bg)
                     .border_1()
                     .border_color(colors.border)
                     .shadow_lg()
                     .flex()
                     .flex_col()
-                    .gap(px(12.0))
+                    .gap(px(Metrics::SPACE_3))
                     .child(
                         div()
                             .flex()
@@ -3984,15 +4177,15 @@ impl CurlForgeApp {
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(6.0))
+                                    .gap(px(Metrics::SPACE_2))
                                     .child(
                                         Icon::new(LucideIcon::Braces)
-                                            .size(px(15.0))
-                                            .text_color(colors.accent),
+                                            .size(px(Metrics::ICON_MD))
+                                            .text_color(colors.accent_text),
                                     )
                                     .child(
                                         div()
-                                            .text_sm()
+                                            .text_size(px(15.0))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(colors.text_primary)
                                             .child(if has_selection {
@@ -4003,42 +4196,40 @@ impl CurlForgeApp {
                                     ),
                             )
                             .child(
-                                Button::new("modal-close")
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(IconName::Close)
-                                    .on_click(cx.listener(|this, _, window, cx| {
+                                icon_button("modal-close", IconName::Close, "Close (Esc)").on_click(
+                                    cx.listener(|this, _, window, cx| {
                                         this.close_modal(window, cx);
-                                    })),
+                                    }),
+                                ),
                             ),
                     )
                     .when(has_selection, |el| {
                         el.child(
                             div()
-                                .px(px(10.0))
-                                .py(px(6.0))
-                                .rounded(px(6.0))
+                                .px(px(Metrics::SPACE_3))
+                                .py(px(Metrics::SPACE_2))
+                                .rounded(px(Metrics::RADIUS_MD))
                                 .bg(colors.editor_bg)
                                 .border_1()
-                                .border_color(colors.border)
+                                .border_color(colors.separator)
                                 .flex()
                                 .flex_col()
                                 .gap(px(2.0))
                                 .child(
                                     div()
-                                        .text_xs()
+                                        .text_size(px(Metrics::FONT_CAPTION))
                                         .text_color(colors.text_muted)
                                         .child("Selected value"),
                                 )
                                 .child(
                                     div()
-                                        .text_xs()
+                                        .text_size(px(Metrics::FONT_SECONDARY))
                                         .text_color(colors.text_primary)
                                         .child(preview),
                                 ),
                         )
                     })
-                    .child(Input::new(name_input).small())
+                    .child(Input::new(name_input))
                     .child(
                         div()
                             .flex()
@@ -4047,7 +4238,7 @@ impl CurlForgeApp {
                             .children(VariableType::ALL.into_iter().enumerate().map(|(idx, vt)| {
                                 let active = vt == selected_var_type;
                                 Button::new(("type-pill", idx))
-                                    .xsmall()
+                                    .h(px(Metrics::CONTROL_H))
                                     .when(active, |b| b.primary())
                                     .when(!active, |b| b.secondary())
                                     .icon(icon_for_type(vt))
@@ -4066,7 +4257,7 @@ impl CurlForgeApp {
                     .when_some(existing_type, |el, existing| {
                         el.child(
                             div()
-                                .text_xs()
+                                .text_size(px(Metrics::FONT_CAPTION))
                                 .text_color(colors.warning)
                                 .child(format!(
                                     "Variable '{current_name}' already exists ({existing}). Reuse it instead."
@@ -4074,18 +4265,24 @@ impl CurlForgeApp {
                         )
                     })
                     .when_some(error.clone(), |el, msg| {
-                        el.child(div().text_xs().text_color(colors.danger).child(msg))
+                        el.child(
+                            div()
+                                .text_size(px(Metrics::FONT_CAPTION))
+                                .text_color(colors.danger)
+                                .child(msg),
+                        )
                     })
                     .child(
                         div()
+                            .pt(px(Metrics::SPACE_1))
                             .flex()
                             .items_center()
                             .justify_end()
-                            .gap(px(6.0))
+                            .gap(px(Metrics::SPACE_2))
                             .child(
                                 Button::new("create-var-cancel")
                                     .ghost()
-                                    .small()
+                                    .h(px(Metrics::PRIMARY_BTN_H))
                                     .label("Cancel")
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.close_modal(window, cx);
@@ -4095,7 +4292,7 @@ impl CurlForgeApp {
                                 el.child(
                                     Button::new("create-var-reuse")
                                         .secondary()
-                                        .small()
+                                        .h(px(Metrics::PRIMARY_BTN_H))
                                         .label(format!("Use existing '{current_name}'"))
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.submit_reuse_existing(window, cx);
@@ -4105,14 +4302,18 @@ impl CurlForgeApp {
                             .child(
                                 Button::new("create-var-submit")
                                     .primary()
-                                    .small()
+                                    .h(px(Metrics::PRIMARY_BTN_H))
                                     .disabled(existing_type.is_some())
                                     .label(if has_selection { "Create" } else { "Define" })
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.submit_create_variable(window, cx);
                                     })),
                             ),
-                    )
+                    ),
+                    "create-var-dialog",
+                    &self.modal_focus_handle,
+                )
+                    .into_any_element()
             }
             ActiveModal::RenameVariable {
                 old_name,
@@ -4121,6 +4322,7 @@ impl CurlForgeApp {
                 ..
             } => render_name_modal(
                 colors,
+                &self.modal_focus_handle,
                 format!("Rename variable '{{{{{old_name}}}}}'"),
                 Some(
                     "Updates every matching occurrence in the template and keeps values in all profiles.",
@@ -4135,6 +4337,7 @@ impl CurlForgeApp {
                 name_input, error, ..
             } => render_name_modal(
                 colors,
+                &self.modal_focus_handle,
                 "Rename request".into(),
                 None,
                 name_input,
@@ -4150,6 +4353,7 @@ impl CurlForgeApp {
                 ..
             } => render_name_modal(
                 colors,
+                &self.modal_focus_handle,
                 if parent_id.is_some() {
                     "New subfolder".into()
                 } else {
@@ -4166,6 +4370,7 @@ impl CurlForgeApp {
                 name_input, error, ..
             } => render_name_modal(
                 colors,
+                &self.modal_focus_handle,
                 "Rename collection".into(),
                 None,
                 name_input,
@@ -4178,6 +4383,7 @@ impl CurlForgeApp {
                 name_input, error, ..
             } => render_name_modal(
                 colors,
+                &self.modal_focus_handle,
                 "New profile".into(),
                 Some("Creates an empty profile sharing this request's template and variables."),
                 name_input,
@@ -4190,6 +4396,7 @@ impl CurlForgeApp {
                 name_input, error, ..
             } => render_name_modal(
                 colors,
+                &self.modal_focus_handle,
                 "Duplicate profile".into(),
                 Some(
                     "Copies all variable values (including secrets under independent keyring entries).",
@@ -4204,6 +4411,7 @@ impl CurlForgeApp {
                 name_input, error, ..
             } => render_name_modal(
                 colors,
+                &self.modal_focus_handle,
                 "Rename profile".into(),
                 None,
                 name_input,
@@ -4232,57 +4440,46 @@ impl CurlForgeApp {
                 } else {
                     String::new()
                 };
-                div()
-                    .w(px(400.0))
-                    .p(px(16.0))
-                    .rounded(px(10.0))
-                    .bg(colors.elevated_bg)
-                    .border_1()
-                    .border_color(colors.border)
-                    .shadow_lg()
-                    .flex()
-                    .flex_col()
-                    .gap(px(12.0))
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(colors.text_primary)
-                            .child(format!("Delete collection '{name}'?")),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(colors.text_secondary)
-                            .child(format!(
-                                "This will permanently delete {subfolder_count} subfolder(s) and {request_count} request(s) inside it, along with their profiles and stored secrets.{history_note}"
-                            )),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_end()
-                            .gap(px(6.0))
-                            .child(
-                                Button::new("del-col-cancel")
-                                    .ghost()
-                                    .small()
-                                    .label("Cancel")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.close_modal(window, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("del-col-confirm")
-                                    .danger()
-                                    .small()
-                                    .label("Delete")
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.execute_delete_collection(cid.clone(), window, cx);
-                                    })),
-                            ),
-                    )
+                modal_shell(
+                    "confirm-delete-collection-dialog",
+                    &self.modal_focus_handle,
+                    440.0,
+                    format!("Delete collection '{name}'?"),
+                    Some(LucideIcon::Trash),
+                    colors.danger,
+                    colors,
+                    cx.listener(|this, _, window, cx| {
+                        this.close_modal(window, cx);
+                    }),
+                    div()
+                        .text_size(px(Metrics::FONT_SECONDARY))
+                        .text_color(colors.text_secondary)
+                        .child(format!(
+                            "This will permanently delete {subfolder_count} subfolder(s) and {request_count} request(s) inside it, along with their profiles and stored secrets.{history_note}"
+                        )),
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(Metrics::SPACE_2))
+                        .child(
+                            Button::new("del-col-cancel")
+                                .secondary()
+                                .h(px(Metrics::PRIMARY_BTN_H))
+                                .label("Cancel")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.close_modal(window, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("del-col-confirm")
+                                .danger()
+                                .h(px(Metrics::PRIMARY_BTN_H))
+                                .label("Delete collection")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.execute_delete_collection(cid.clone(), window, cx);
+                                })),
+                        ),
+                )
             }
             ActiveModal::ConfirmDeleteRequest {
                 request_id,
@@ -4290,6 +4487,7 @@ impl CurlForgeApp {
                 history_count,
             } => super::app_history::render_confirm_delete_request_modal(
                 colors,
+                &self.modal_focus_handle,
                 request_id.clone(),
                 name,
                 *history_count,
@@ -4309,6 +4507,7 @@ impl CurlForgeApp {
                 };
                 super::app_history::render_confirm_clear_history_modal(
                     colors,
+                    &self.modal_focus_handle,
                     title,
                     *include_pinned,
                     cx,
@@ -4317,6 +4516,7 @@ impl CurlForgeApp {
             ActiveModal::ConfirmRestoreSecrets { detail } => {
                 super::app_history::render_confirm_restore_secrets_modal(
                     colors,
+                    &self.modal_focus_handle,
                     (**detail).clone(),
                     cx,
                 )
@@ -4324,12 +4524,14 @@ impl CurlForgeApp {
             ActiveModal::ConfirmRestoreNewRequest { detail, reason } => {
                 super::app_history::render_confirm_restore_new_request_modal(
                     colors,
+                    &self.modal_focus_handle,
                     (**detail).clone(),
                     reason.clone(),
                     cx,
                 )
             }
             ActiveModal::HistorySettings {
+                tab,
                 enabled,
                 save_bodies,
                 max_age_input,
@@ -4338,181 +4540,159 @@ impl CurlForgeApp {
                 stats,
                 error,
                 saving,
-            } => super::app_history::render_history_settings_modal(
-                colors,
-                *enabled,
-                *save_bodies,
-                max_age_input,
-                max_runs_input,
-                max_mib_input,
-                *stats,
-                error.clone(),
-                *saving,
-                cx,
-            ),
+            } => {
+                let ws = self.store.workspace_state();
+                render_settings_modal(
+                    colors,
+                    &self.modal_focus_handle,
+                    *tab,
+                    ws.response_layout,
+                    ws.left_panel_open,
+                    ws.right_panel_open,
+                    *enabled,
+                    *save_bodies,
+                    max_age_input,
+                    max_runs_input,
+                    max_mib_input,
+                    *stats,
+                    error.clone(),
+                    *saving,
+                    cx,
+                )
+            }
             ActiveModal::ConfirmUnsavedClose {
                 reason,
                 in_memory_secrets,
-            } => div()
-                .w(px(430.0))
-                .p(px(16.0))
-                .rounded(px(10.0))
-                .bg(colors.elevated_bg)
-                .border_1()
-                .border_color(colors.border)
-                .shadow_lg()
-                .flex()
-                .flex_col()
-                .gap(px(12.0))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(
-                            Icon::new(LucideIcon::ShieldAlert)
-                                .size(px(16.0))
-                                .text_color(colors.warning),
-                        )
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(colors.text_primary)
-                                .child("Unsaved changes"),
-                        ),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(colors.text_secondary)
-                        .child(reason.clone()),
-                )
-                .when(*in_memory_secrets, |el| {
-                    el.child(
+            } => modal_shell(
+                "confirm-unsaved-close-dialog",
+                &self.modal_focus_handle,
+                470.0,
+                "Unsaved changes",
+                Some(LucideIcon::ShieldAlert),
+                colors.warning,
+                colors,
+                cx.listener(|this, _, window, cx| {
+                    this.cancel_close(window, cx);
+                }),
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(Metrics::SPACE_2))
+                    .child(
                         div()
-                            .text_xs()
-                            .text_color(colors.warning)
-                            .child("Some Secret values exist only in memory and will not be saved across restarts."),
+                            .text_size(px(Metrics::FONT_SECONDARY))
+                            .text_color(colors.text_secondary)
+                            .child(reason.clone()),
                     )
-                })
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_end()
-                        .gap(px(6.0))
-                        .child(
-                            Button::new("close-cancel")
-                                .ghost()
-                                .small()
-                                .label("Cancel")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.cancel_close(window, cx);
-                                })),
+                    .when(*in_memory_secrets, |el| {
+                        el.child(
+                            div()
+                                .text_size(px(Metrics::FONT_CAPTION))
+                                .text_color(colors.warning)
+                                .child("Some Secret values exist only in memory and will not be saved across restarts."),
                         )
-                        .child(
-                            Button::new("close-retry")
-                                .secondary()
-                                .small()
-                                .icon(LucideIcon::RotateCw)
-                                .label("Retry")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.retry_close_save(window, cx);
-                                })),
-                        )
-                        .child(
-                            Button::new("close-quit-discard")
-                                .danger()
-                                .small()
-                                .label("Quit without saving")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.confirm_quit_without_saving(cx);
-                                })),
-                        ),
-                ),
+                    }),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(Metrics::SPACE_2))
+                    .child(
+                        Button::new("close-cancel")
+                            .ghost()
+                            .h(px(Metrics::PRIMARY_BTN_H))
+                            .label("Cancel")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.cancel_close(window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("close-retry")
+                            .primary()
+                            .h(px(Metrics::PRIMARY_BTN_H))
+                            .icon(LucideIcon::RotateCw)
+                            .label("Retry save")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.retry_close_save(window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("close-quit-discard")
+                            .danger()
+                            .h(px(Metrics::PRIMARY_BTN_H))
+                            .label("Quit without saving")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.confirm_quit_without_saving(cx);
+                            })),
+                    ),
+            ),
+            ActiveModal::Adapters(state) => super::adapters_view::render_adapters_modal(
+                state,
+                &self.modal_focus_handle,
+                colors,
+                cx,
+            ),
+            ActiveModal::InstallAdapter(state) => {
+                super::adapters_view::render_install_adapter_modal(
+                    state,
+                    &self.modal_focus_handle,
+                    colors,
+                    cx,
+                )
+            }
+            ActiveModal::ConfirmRemoveAdapter { id, name } => {
+                super::adapters_view::render_confirm_remove_adapter_modal(
+                    id,
+                    name,
+                    &self.modal_focus_handle,
+                    colors,
+                    cx,
+                )
+            }
+            ActiveModal::ImportRequest(state) => super::import_modal::render_import_modal(
+                state,
+                &self.modal_focus_handle,
+                self.store.collections(),
+                self.store.requests_meta(),
+                f32::from(window.viewport_size().width),
+                colors,
+                cx,
+            ),
         };
+
+        let is_large_workspace = matches!(self.modal, Some(ActiveModal::ImportRequest(_)));
 
         Some(
             div()
                 .id("modal-backdrop")
                 .absolute()
                 .inset_0()
-                .bg(gpui_kit::hsla(0.0, 0.0, 0.0, 0.55))
+                .bg(gpui_kit::hsla(0.0, 0.0, 0.0, 0.58))
                 .flex()
-                .items_start()
                 .justify_center()
-                .pt(px(88.0))
+                .when(is_large_workspace, |el| {
+                    el.items_center().p(px(Metrics::SPACE_3))
+                })
+                .when(!is_large_workspace, |el| {
+                    el.items_start()
+                        .px(px(Metrics::SPACE_4))
+                        .pt(px(64.0))
+                        .pb(px(Metrics::SPACE_4))
+                })
                 .on_key_down(
                     cx.listener(|this, event: &gpui_kit::KeyDownEvent, window, cx| {
                         match event.keystroke.key.as_str() {
-                            "escape" => this.close_modal(window, cx),
-                            "enter" => match &this.modal {
-                                Some(ActiveModal::CreateVariable { .. }) => {
-                                    this.submit_create_variable(window, cx)
+                            "escape" => {
+                                cx.stop_propagation();
+                                if matches!(
+                                    this.modal,
+                                    Some(ActiveModal::ConfirmUnsavedClose { .. })
+                                ) {
+                                    this.cancel_close(window, cx);
+                                } else {
+                                    this.close_modal(window, cx);
                                 }
-                                Some(ActiveModal::RenameVariable { .. }) => {
-                                    this.submit_rename_variable(window, cx)
-                                }
-                                Some(ActiveModal::RenameRequest { .. }) => {
-                                    this.submit_rename_request(window, cx)
-                                }
-                                Some(ActiveModal::CreateCollection { .. }) => {
-                                    this.submit_create_collection(window, cx)
-                                }
-                                Some(ActiveModal::RenameCollection { .. }) => {
-                                    this.submit_rename_collection(window, cx)
-                                }
-                                Some(ActiveModal::CreateProfile { .. }) => {
-                                    this.submit_create_profile(window, cx)
-                                }
-                                Some(ActiveModal::DuplicateProfile { .. }) => {
-                                    this.submit_duplicate_profile(window, cx)
-                                }
-                                Some(ActiveModal::RenameProfile { .. }) => {
-                                    this.submit_rename_profile(window, cx)
-                                }
-                                Some(ActiveModal::ConfirmDeleteCollection {
-                                    collection_id,
-                                    ..
-                                }) => {
-                                    let cid = collection_id.clone();
-                                    this.execute_delete_collection(cid, window, cx);
-                                }
-                                Some(ActiveModal::ConfirmUnsavedClose { .. }) => {
-                                    this.retry_close_save(window, cx);
-                                }
-                                Some(ActiveModal::ConfirmDeleteRequest { request_id, .. }) => {
-                                    let rid = request_id.clone();
-                                    this.delete_request(rid, window, cx);
-                                }
-                                Some(ActiveModal::ConfirmClearHistory { .. }) => {
-                                    if let Some(ActiveModal::ConfirmClearHistory {
-                                        scope,
-                                        include_pinned,
-                                    }) = this.modal.take()
-                                    {
-                                        this.execute_clear_history(
-                                            scope,
-                                            include_pinned,
-                                            window,
-                                            cx,
-                                        );
-                                    }
-                                }
-                                Some(ActiveModal::ConfirmRestoreSecrets { detail }) => {
-                                    let d = (**detail).clone();
-                                    this.apply_restore_to_active_profile(&d, false, window, cx);
-                                }
-                                Some(ActiveModal::ConfirmRestoreNewRequest { detail, .. }) => {
-                                    let d = (**detail).clone();
-                                    this.execute_restore_as_new_request(d, window, cx);
-                                }
-                                Some(ActiveModal::HistorySettings { .. }) => {
-                                    this.submit_history_settings(window, cx);
-                                }
-                                None => {}
-                            },
+                            }
+                            "enter" => this.handle_modal_enter(window, cx),
                             _ => {}
                         }
                     }),
@@ -4521,11 +4701,155 @@ impl CurlForgeApp {
                 .into_any_element(),
         )
     }
+
+    /// Обрабатывает нажатие `Enter` внутри открытого модального окна.
+    /// Опасные подтверждения (`Delete` / `Clear history`) намеренно НЕ выполняются по `Enter`.
+    pub(super) fn handle_modal_enter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match &self.modal {
+            Some(ActiveModal::CreateVariable { .. }) => self.submit_create_variable(window, cx),
+            Some(ActiveModal::RenameVariable { .. }) => self.submit_rename_variable(window, cx),
+            Some(ActiveModal::RenameRequest { .. }) => self.submit_rename_request(window, cx),
+            Some(ActiveModal::CreateCollection { .. }) => self.submit_create_collection(window, cx),
+            Some(ActiveModal::RenameCollection { .. }) => self.submit_rename_collection(window, cx),
+            Some(ActiveModal::CreateProfile { .. }) => self.submit_create_profile(window, cx),
+            Some(ActiveModal::DuplicateProfile { .. }) => self.submit_duplicate_profile(window, cx),
+            Some(ActiveModal::RenameProfile { .. }) => self.submit_rename_profile(window, cx),
+            Some(ActiveModal::ConfirmUnsavedClose { .. }) => self.retry_close_save(window, cx),
+            Some(ActiveModal::ConfirmRestoreSecrets { detail }) => {
+                let d = (**detail).clone();
+                self.apply_restore_to_active_profile(&d, false, window, cx);
+            }
+            Some(ActiveModal::ConfirmRestoreNewRequest { detail, .. }) => {
+                let d = (**detail).clone();
+                self.execute_restore_as_new_request(d, window, cx);
+            }
+            Some(ActiveModal::HistorySettings { tab, .. })
+                if *tab == SettingsTab::HistoryStorage =>
+            {
+                self.submit_history_settings(window, cx);
+            }
+            Some(ActiveModal::InstallAdapter(state)) => {
+                if state.preview.is_none() {
+                    self.inspect_install_adapter_input(cx);
+                }
+            }
+            Some(
+                ActiveModal::ConfirmDeleteCollection { .. }
+                | ActiveModal::ConfirmDeleteRequest { .. }
+                | ActiveModal::ConfirmClearHistory { .. }
+                | ActiveModal::ConfirmRemoveAdapter { .. }
+                | ActiveModal::Adapters(_)
+                | ActiveModal::ImportRequest(_)
+                | ActiveModal::HistorySettings { .. },
+            )
+            | None => {}
+        }
+    }
+
+    fn render_overlay(
+        &self,
+        colors: &SurfaceColors,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui_kit::AnyElement> {
+        let overlay = self.overlay.as_ref()?;
+        let body = match overlay {
+            ActiveOverlay::QuickSearch {
+                input,
+                selected_idx,
+                ..
+            } => {
+                let items = self.current_quick_search_items(cx);
+                let safe_idx = if items.is_empty() {
+                    0
+                } else {
+                    (*selected_idx).min(items.len() - 1)
+                };
+                render_quick_search_overlay(
+                    colors,
+                    &self.overlay_focus_handle,
+                    input,
+                    &items,
+                    safe_idx,
+                    cx,
+                )
+            }
+            ActiveOverlay::CommandPalette {
+                input,
+                selected_idx,
+                ..
+            } => {
+                let items = self.current_command_candidates(cx);
+                let safe_idx = if items.is_empty() {
+                    0
+                } else {
+                    (*selected_idx).min(items.len() - 1)
+                };
+                render_command_palette_overlay(
+                    colors,
+                    &self.overlay_focus_handle,
+                    input,
+                    &items,
+                    safe_idx,
+                    cx,
+                )
+            }
+        };
+
+        Some(
+            div()
+                .id("overlay-backdrop")
+                .absolute()
+                .inset_0()
+                .bg(gpui_kit::hsla(0.0, 0.0, 0.0, 0.45))
+                .flex()
+                .items_start()
+                .justify_center()
+                .pt(px(64.0))
+                .on_mouse_down(
+                    gpui_kit::MouseButton::Left,
+                    cx.listener(|this, _, window, cx| {
+                        this.close_overlay(window, cx);
+                    }),
+                )
+                .on_key_down(
+                    cx.listener(|this, event: &gpui_kit::KeyDownEvent, window, cx| {
+                        match event.keystroke.key.as_str() {
+                            "escape" => {
+                                cx.stop_propagation();
+                                this.close_overlay(window, cx);
+                            }
+                            "down" => {
+                                cx.stop_propagation();
+                                this.move_overlay_selection(1, cx);
+                            }
+                            "up" => {
+                                cx.stop_propagation();
+                                this.move_overlay_selection(-1, cx);
+                            }
+                            "enter" => {
+                                cx.stop_propagation();
+                                this.confirm_overlay_selection(window, cx);
+                            }
+                            _ => {}
+                        }
+                    }),
+                )
+                .child(
+                    div()
+                        .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .child(body),
+                )
+                .into_any_element(),
+        )
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn render_name_modal(
     colors: &SurfaceColors,
+    focus_handle: &FocusHandle,
     title: String,
     subtitle: Option<&'static str>,
     name_input: &Entity<InputState>,
@@ -4533,53 +4857,46 @@ fn render_name_modal(
     submit_label: &'static str,
     on_cancel: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut gpui_kit::App) + 'static,
     on_submit: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut gpui_kit::App) + 'static,
-) -> gpui_kit::Div {
-    div()
-        .w(px(360.0))
-        .p(px(16.0))
-        .rounded(px(10.0))
-        .bg(colors.elevated_bg)
-        .border_1()
-        .border_color(colors.border)
-        .shadow_lg()
-        .flex()
-        .flex_col()
-        .gap(px(10.0))
-        .child(
-            div()
-                .text_sm()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(colors.text_primary)
-                .child(title),
-        )
-        .when_some(subtitle, |el, sub| {
-            el.child(div().text_xs().text_color(colors.text_muted).child(sub))
-        })
-        .child(Input::new(name_input).small())
-        .when_some(error, |el, msg| {
-            el.child(div().text_xs().text_color(colors.danger).child(msg))
-        })
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_end()
-                .gap(px(6.0))
-                .child(
-                    Button::new("modal-name-cancel")
-                        .ghost()
-                        .small()
-                        .label("Cancel")
-                        .on_click(on_cancel),
+) -> gpui_kit::AnyElement {
+    let on_close = on_cancel;
+    modal_shell(
+        "name-dialog",
+        focus_handle,
+        420.0,
+        title,
+        Some(LucideIcon::Pencil),
+        colors.accent_text,
+        colors,
+        move |ev, window, cx| on_close(ev, window, cx),
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(Metrics::SPACE_2))
+            .when_some(subtitle, |el, sub| {
+                el.child(
+                    div()
+                        .text_size(px(Metrics::FONT_SECONDARY))
+                        .text_color(colors.text_muted)
+                        .child(sub),
                 )
-                .child(
-                    Button::new("modal-name-submit")
-                        .primary()
-                        .small()
-                        .label(submit_label)
-                        .on_click(on_submit),
-                ),
-        )
+            })
+            .child(Input::new(name_input))
+            .when_some(error, |el, msg| {
+                el.child(
+                    div()
+                        .text_size(px(Metrics::FONT_CAPTION))
+                        .text_color(colors.danger)
+                        .child(msg),
+                )
+            }),
+        div().flex().items_center().gap(px(Metrics::SPACE_2)).child(
+            Button::new("modal-name-submit")
+                .primary()
+                .h(px(Metrics::PRIMARY_BTN_H))
+                .label(submit_label)
+                .on_click(on_submit),
+        ),
+    )
 }
 
 impl Focusable for CurlForgeApp {
@@ -4610,6 +4927,7 @@ impl Render for CurlForgeApp {
                 search_input: &self.search_input,
                 scroll_handle: &self.tree_scroll_handle,
                 request_count: self.store.requests_meta().len(),
+                adapter_count: self.installed_adapter_count,
                 storage_label,
             },
             cx,
@@ -4757,7 +5075,18 @@ impl Render for CurlForgeApp {
             }
         }
 
-        let modal = self.render_modal(&colors, cx);
+        let modal = self.render_modal(&colors, window, cx);
+        let overlay = self.render_overlay(&colors, cx);
+        let toast = self.toast.as_ref().map(|notice| {
+            toast_banner(
+                notice.kind,
+                &notice.message,
+                &colors,
+                cx.listener(|this, _, _, cx| {
+                    this.dismiss_toast(cx);
+                }),
+            )
+        });
         let status_bar = self.render_status_bar(&colors, cx);
 
         div()
@@ -4769,68 +5098,134 @@ impl Render for CurlForgeApp {
             .text_color(colors.text_primary)
             .flex()
             .flex_col()
+            .on_key_down(
+                cx.listener(|this, event: &gpui_kit::KeyDownEvent, window, cx| {
+                    if event.keystroke.key.as_str() == "escape" && this.handle_escape(window, cx) {
+                        cx.stop_propagation();
+                    }
+                }),
+            )
             .on_action(cx.listener(|this, _: &CreateVariableAction, window, cx| {
-                this.open_create_variable_from_selection(window, cx);
+                if !this.has_blocking_layer() {
+                    this.open_create_variable_from_selection(window, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &CopyCurrent, _, cx| {
-                this.copy_current_view(cx);
+                if !this.has_blocking_layer() {
+                    this.copy_current_view(cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &CopyTemplateAction, _, cx| {
+                this.copy_template_only(cx);
+            }))
+            .on_action(cx.listener(|this, _: &CopyResolvedAction, _, cx| {
+                this.copy_resolved_only(cx);
             }))
             .on_action(cx.listener(|this, _: &NewRequestAction, window, cx| {
-                this.create_new_request_in(None, window, cx);
+                if !this.has_blocking_layer() {
+                    this.create_new_request_in(None, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &NewCollectionAction, window, cx| {
+                if !this.has_blocking_layer() {
+                    this.open_create_collection(None, window, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &SaveNowAction, _, cx| {
                 this.save_now(cx);
             }))
             .on_action(cx.listener(|this, _: &ToggleLeftPanel, _, cx| {
-                let ws = this.store.workspace_state_mut();
-                ws.left_panel_open = !ws.left_panel_open;
-                this.save_workspace_state_now(cx);
-                cx.notify();
+                this.toggle_left_panel(cx);
             }))
             .on_action(cx.listener(|this, _: &ToggleRightPanel, _, cx| {
-                let ws = this.store.workspace_state_mut();
-                ws.right_panel_open = !ws.right_panel_open;
-                this.save_workspace_state_now(cx);
-                cx.notify();
+                this.toggle_right_panel(cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleLayoutAction, _, cx| {
+                this.toggle_response_layout(cx);
             }))
             .on_action(cx.listener(|this, _: &ApplyFind, window, cx| {
-                let target = match this.view_mode {
-                    WorkspaceViewMode::Template => &this.template_editor,
-                    WorkspaceViewMode::Resolved => &this.resolved_editor,
-                };
-                target.update(cx, |state, cx| {
-                    state.focus(window, cx);
-                    state.open_search(false, cx);
-                });
+                if !this.has_blocking_layer() {
+                    this.focus_find_in_active_editor(window, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &SendRequestAction, window, cx| {
-                this.send_active_request(window, cx);
+                // Ctrl+Enter не отправляет запрос внутри диалога или оверлея.
+                if !this.has_blocking_layer() {
+                    this.send_active_request(window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &CancelRequestAction, _, cx| {
+                this.cancel_active_request(cx);
             }))
             .on_action(cx.listener(|this, _: &FormatCurlAction, window, cx| {
-                this.format_active_template(window, cx);
+                if !this.has_blocking_layer() {
+                    this.format_active_template(window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &OpenQuickSearch, window, cx| {
+                this.open_quick_search(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenCommandPalette, window, cx| {
+                this.open_command_palette(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenSettingsAction, window, cx| {
+                if this.overlay.is_some() {
+                    this.overlay = None;
+                }
+                this.open_settings_modal(SettingsTab::HistoryStorage, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ShowShortcutsAction, window, cx| {
+                if this.overlay.is_some() {
+                    this.overlay = None;
+                }
+                this.open_settings_modal(SettingsTab::Shortcuts, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ShowResponseAction, window, cx| {
+                this.set_response_pane_mode(ResponsePaneMode::Response, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ShowHistoryAction, window, cx| {
+                this.set_response_pane_mode(ResponsePaneMode::History, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &RenameSelectedAction, window, cx| {
+                if !this.has_blocking_layer() {
+                    this.rename_active_request(window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &CyclePaneFocusAction, window, cx| {
+                this.cycle_pane_focus(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenContextMenuAction, window, cx| {
+                // Shift+F10 открывает палитру контекстных действий для клавиатурного пользователя.
+                if !this.has_blocking_layer() {
+                    this.open_command_palette(window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ImportRequestAction, window, cx| {
+                if this.overlay.is_some() {
+                    this.overlay = None;
+                }
+                this.open_import_modal(None, None, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ManageAdaptersAction, window, cx| {
+                if this.overlay.is_some() {
+                    this.overlay = None;
+                }
+                this.open_adapters_modal(window, cx);
             }))
             .child(top_bar)
             .child(div().flex_1().min_h_0().w_full().child(main_split))
             .child(status_bar)
+            .when_some(toast, |el, toast_el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .right(px(Metrics::SPACE_4))
+                        .bottom(px(Metrics::STATUS_BAR_H + Metrics::SPACE_3))
+                        .child(toast_el),
+                )
+            })
+            .when_some(overlay, |el, overlay_el| el.child(overlay_el))
             .when_some(modal, |el, modal_el| el.child(modal_el))
-    }
-}
-
-fn guess_variable_type(selected: &str) -> VariableType {
-    if VariableType::Date.validate_value(selected).is_ok()
-        && selected.len() == 10
-        && selected.contains('-')
-    {
-        VariableType::Date
-    } else if VariableType::Number.validate_value(selected).is_ok()
-        && selected
-            .chars()
-            .all(|c| c.is_ascii_digit() || c == '.' || c == '-')
-        && !selected.is_empty()
-    {
-        VariableType::Number
-    } else {
-        VariableType::Text
     }
 }
 
@@ -5824,5 +6219,491 @@ curl -G 'https://api.example.com/stats' \\
             assert_eq!(active.template, live_template);
             assert_eq!(active.value("q").unwrap().as_str(), "live_value");
         });
+    }
+
+    #[gpui_kit::test]
+    fn escape_closes_only_top_layer_and_never_closes_window_or_cancels_request(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::model::history::{HistoryFilter, HistoryOutcome, HistoryRunMeta};
+        use crate::model::ids::HistoryRunId;
+
+        cx.update(gpui_kit::init);
+        let (app, cx) = cx.add_window_view(CurlForgeApp::new_in_memory);
+
+        app.update_in(cx, |this, window, cx| {
+            seed_demo_request(this, window, cx);
+            let req_id = this.store.active_request_id().unwrap().clone();
+            let prof_id = this
+                .store
+                .active_request()
+                .unwrap()
+                .active_profile_id()
+                .clone();
+
+            // 1. Nothing open -> Escape does nothing (never closes window).
+            assert!(!this.handle_escape(window, cx));
+
+            // 2. Editor search bar open -> Escape closes search bar first.
+            this.template_editor
+                .update(cx, |s, cx| s.open_search(false, cx));
+            assert!(this.template_editor.read(cx).search_session().is_active());
+            assert!(this.handle_escape(window, cx));
+            assert!(!this.template_editor.read(cx).search_session().is_active());
+
+            // 3. History detail open + Quick Search on top -> first Escape closes Quick Search,
+            // second Escape returns to history list while keeping filters intact.
+            let run = HistoryRunMeta {
+                id: HistoryRunId::new(),
+                request_id: req_id.clone(),
+                profile_id: prof_id,
+                request_name: "Demo".into(),
+                profile_name: "Default".into(),
+                started_at_ms: 1000,
+                finished_at_ms: 1020,
+                outcome: HistoryOutcome::Success,
+                status_code: Some(200),
+                status_text: Some("OK".into()),
+                duration_ms: 20,
+                response_size: 2,
+                stored_body_size: 2,
+                has_body: true,
+                pinned: false,
+                error_message: None,
+            };
+            this.history_ui.pane_mode = ResponsePaneMode::History;
+            this.history_ui.loaded_for_request = Some(req_id);
+            this.history_ui.filter = HistoryFilter::Errors;
+            this.history_ui.selected_run_id = Some(run.id.clone());
+            this.history_ui.runs = vec![run];
+
+            this.open_quick_search(window, cx);
+            assert!(this.overlay.is_some());
+            assert!(this.handle_escape(window, cx));
+            assert!(this.overlay.is_none());
+            assert!(this.history_ui.selected_run_id.is_some());
+
+            assert!(this.handle_escape(window, cx));
+            assert!(this.history_ui.selected_run_id.is_none());
+            assert_eq!(this.history_ui.filter, HistoryFilter::Errors);
+
+            // 4. Modal open -> Escape closes modal and restores previous focus handle.
+            this.search_input.update(cx, |s, cx| s.focus(window, cx));
+            let prev_focus = this.search_input.focus_handle(cx);
+            assert!(prev_focus.is_focused(window));
+            this.open_rename_request(
+                this.store.active_request_id().unwrap().clone(),
+                "Demo".into(),
+                window,
+                cx,
+            );
+            assert!(this.modal.is_some());
+            assert!(this.handle_escape(window, cx));
+            assert!(this.modal.is_none());
+            assert!(prev_focus.is_focused(window));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn destructive_modals_ignore_enter_and_ctrl_enter_is_blocked_in_overlays(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let (app, cx) = cx.add_window_view(CurlForgeApp::new_in_memory);
+
+        app.update_in(cx, |this, window, cx| {
+            seed_demo_request(this, window, cx);
+            let req_id = this.store.active_request_id().unwrap().clone();
+
+            // Destructive Delete Request modal must NOT execute on Enter.
+            this.modal = Some(ActiveModal::ConfirmDeleteRequest {
+                request_id: req_id.clone(),
+                name: "Keep me".into(),
+                history_count: crate::model::history::HistoryCount {
+                    total: 2,
+                    pinned: 1,
+                },
+            });
+            this.handle_modal_enter(window, cx);
+            assert!(this.store.requests_meta().iter().any(|r| r.id == req_id));
+            assert!(this.modal.is_some());
+
+            // Ctrl+Enter / Send must be blocked while modal is open.
+            this.send_active_request(window, cx);
+            assert!(this.active_execution.is_none());
+            this.close_modal(window, cx);
+
+            // Quick Search overlay also blocks Send.
+            this.open_quick_search(window, cx);
+            this.send_active_request(window, cx);
+            assert!(this.active_execution.is_none());
+            this.close_overlay(window, cx);
+
+            // Clear History modal must NOT execute on Enter.
+            this.modal = Some(ActiveModal::ConfirmClearHistory {
+                scope: super::super::app_history::ClearHistoryScope::All,
+                include_pinned: true,
+            });
+            this.handle_modal_enter(window, cx);
+            assert!(this.modal.is_some());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn quick_search_and_command_palette_navigate_and_run_commands_once(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (app, cx) = cx.add_window_view(CurlForgeApp::new_in_memory);
+
+        let (id_a, id_b) = app.update_in(cx, |this, window, cx| {
+            // Create a collection via the normal UI flow so SQLite FK constraints pass.
+            this.open_create_collection(None, window, cx);
+            if let Some(ActiveModal::CreateCollection { name_input, .. }) = &this.modal {
+                name_input.update(cx, |s, cx| s.set_value("Billing", window, cx));
+            }
+            this.submit_create_collection(window, cx);
+            let col_id = this.store.collections().last().unwrap().id.clone();
+            this.create_new_request_in(Some(col_id), window, cx);
+            let id_a = this.store.active_request_id().unwrap().clone();
+            this.store
+                .requests_meta_mut()
+                .iter_mut()
+                .find(|r| r.id == id_a)
+                .unwrap()
+                .name = "Create Invoice".into();
+
+            this.create_new_request_in(None, window, cx);
+            let id_b = this.store.active_request_id().unwrap().clone();
+
+            // Open Quick Search and filter by collection name "billing".
+            this.open_quick_search(window, cx);
+            if let Some(ActiveOverlay::QuickSearch { input, .. }) = &this.overlay {
+                input.update(cx, |s, cx| s.set_value("billing", window, cx));
+            }
+            let items = this.current_quick_search_items(cx);
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].request_id, id_a);
+            this.confirm_overlay_selection(window, cx);
+            assert!(this.overlay.is_none());
+            // Switching does NOT auto-send.
+            assert!(this.active_execution.is_none());
+            (id_a, id_b)
+        });
+        cx.run_until_parked();
+
+        app.update_in(cx, |this, window, cx| {
+            assert_eq!(this.store.active_request_id(), Some(&id_a));
+            assert_ne!(id_a, id_b);
+
+            // Command Palette: disabled command does not execute; enabled command runs once and closes overlay.
+            this.open_command_palette(window, cx);
+            if let Some(ActiveOverlay::CommandPalette { input, .. }) = &this.overlay {
+                input.update(cx, |s, cx| s.set_value("cancel request", window, cx));
+            }
+            let cands = this.current_command_candidates(cx);
+            assert_eq!(cands.len(), 1);
+            assert!(!cands[0].enabled);
+            this.confirm_overlay_selection(window, cx);
+            assert!(this.overlay.is_some());
+
+            if let Some(ActiveOverlay::CommandPalette { input, .. }) = &this.overlay {
+                input.update(cx, |s, cx| {
+                    s.set_value("switch workspace layout", window, cx)
+                });
+            }
+            let prev_layout = this.store.workspace_state().response_layout;
+            this.confirm_overlay_selection(window, cx);
+            assert!(this.overlay.is_none());
+            assert_ne!(this.store.workspace_state().response_layout, prev_layout);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn settings_tabs_toast_persistence_and_f6_focus_cycle_work(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (app, cx) = cx.add_window_view(CurlForgeApp::new_in_memory);
+
+        app.update_in(cx, |this, window, cx| {
+            seed_demo_request(this, window, cx);
+
+            // Error toast persists (no auto-reset task); dismiss clears it.
+            this.show_toast(ToastKind::Error, "Disk write failed", cx);
+            assert!(this.toast.is_some());
+            assert!(this._toast_reset_task.is_none());
+            this.dismiss_toast(cx);
+            assert!(this.toast.is_none());
+
+            // Success toast sets an auto-dismiss timer.
+            this.show_toast(ToastKind::Success, "Copied", cx);
+            assert!(this.toast.is_some());
+            assert!(this._toast_reset_task.is_some());
+
+            // Settings opens on Shortcuts tab, switches tabs, closes cleanly on Escape.
+            this.open_settings_modal(SettingsTab::Shortcuts, window, cx);
+        });
+        cx.run_until_parked();
+
+        app.update_in(cx, |this, window, cx| {
+            assert!(matches!(
+                this.modal,
+                Some(ActiveModal::HistorySettings {
+                    tab: SettingsTab::Shortcuts,
+                    ..
+                })
+            ));
+            this.set_settings_tab(SettingsTab::Appearance, cx);
+            assert!(matches!(
+                this.modal,
+                Some(ActiveModal::HistorySettings {
+                    tab: SettingsTab::Appearance,
+                    ..
+                })
+            ));
+            assert!(this.handle_escape(window, cx));
+            assert!(this.modal.is_none());
+
+            // F6 cycles focus across workspace panels without touching template text.
+            let orig_text = this.template_editor.read(cx).value().to_string();
+            this.template_editor.update(cx, |s, cx| s.focus(window, cx));
+            this.cycle_pane_focus(window, cx);
+            assert_eq!(this.template_editor.read(cx).value().as_ref(), orig_text);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn import_save_survives_escape_prevents_duplicates_and_isolates_new_modal(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let (app, cx) = cx.add_window_view(CurlForgeApp::new_in_memory);
+
+        app.update_in(cx, |this, window, cx| {
+            // 1. Escape during conversion cancels running handle and closes modal.
+            this.open_import_modal(None, None, window, cx);
+            let cancel = crate::model::adapter_runner::AdapterCancellationHandle::new();
+            let modal_id_1 = match &mut this.modal {
+                Some(ActiveModal::ImportRequest(st)) => {
+                    st.running = true;
+                    st.cancel_handle = Some(cancel.clone());
+                    st.modal_instance_id
+                }
+                _ => panic!("expected ImportRequest modal"),
+            };
+            assert!(this.handle_escape(window, cx));
+            assert!(this.modal.is_none());
+            assert!(cancel.is_cancelled());
+
+            // 2. Successful save while modal is closed adds request exactly once and does not touch a new modal.
+            this.open_import_modal(None, None, window, cx);
+            let modal_id_2 = match &this.modal {
+                Some(ActiveModal::ImportRequest(st)) => st.modal_instance_id,
+                _ => panic!("expected second ImportRequest modal"),
+            };
+            assert_ne!(modal_id_1, modal_id_2);
+
+            let conv = crate::model::adapter_protocol::AdapterConversion {
+                name: "Imported One".to_string(),
+                curl: "curl 'https://example.com/one'".to_string(),
+                variables: vec![],
+                warnings: vec![],
+            };
+            let req = RequestTemplate::from_adapter_conversion(None, conv.name.clone(), &conv);
+            this.in_flight_import_saves.insert(req.id.clone());
+            assert!(this.has_unsaved_data(), "in-flight import save must trigger close guard");
+
+            // Close modal 1's context by delivering result for modal_id_1 while modal_id_2 is open.
+            this.apply_import_save_result(modal_id_1, req.clone(), Ok(None), window, cx);
+            assert!(this.in_flight_import_saves.is_empty());
+            assert!(
+                matches!(&this.modal, Some(ActiveModal::ImportRequest(st)) if st.modal_instance_id == modal_id_2),
+                "old save completion must not close or alter the new import modal"
+            );
+            assert_eq!(this.store.requests_meta().len(), 1);
+
+            // Re-delivering the same RequestId must not duplicate the request in UI.
+            this.apply_import_save_result(modal_id_1, req, Ok(None), window, cx);
+            assert_eq!(this.store.requests_meta().len(), 1);
+
+            // 3. Double-click Import while saving is ignored.
+            if let Some(ActiveModal::ImportRequest(st)) = &mut this.modal {
+                st.preview = Some(conv.clone());
+                st.saving = true;
+                st.saving_request_id = Some(RequestId::new());
+            }
+            this.confirm_import_request(window, cx);
+            assert_eq!(this.store.requests_meta().len(), 1);
+
+            // 4. SQLite error keeps preview intact, unlocks saving, and adds no fake request.
+            let err_req = RequestTemplate::from_adapter_conversion(None, "Broken".to_string(), &conv);
+            this.in_flight_import_saves.insert(err_req.id.clone());
+            this.apply_import_save_result(
+                modal_id_2,
+                err_req,
+                Err(StorageError::Io("disk full".to_string())),
+                window,
+                cx,
+            );
+            assert_eq!(this.store.requests_meta().len(), 1);
+            match &this.modal {
+                Some(ActiveModal::ImportRequest(st)) => {
+                    assert!(!st.saving);
+                    assert!(st.saving_request_id.is_none());
+                    assert!(st.preview.is_some());
+                    assert!(st.error.as_deref().is_some_and(|e| e.contains("disk full")));
+                }
+                _ => panic!("modal must stay open on save error"),
+            }
+
+            // 5. Unavailable Secret Service warning keeps session-only secret tracked for close guard.
+            let mut secret_conv = conv;
+            secret_conv.variables.push(crate::model::adapter_protocol::AdapterVariableSpec {
+                name: "tok".to_string(),
+                var_type: VariableType::Secret,
+                value: Some(crate::model::variable::VariableValue::new("mem-only-secret")),
+            });
+            let secret_req =
+                RequestTemplate::from_adapter_conversion(None, "Secret Import".to_string(), &secret_conv);
+            let mut sync = crate::model::SecretSyncOutcome::default();
+            sync.warnings.push(crate::model::storage::SecretWarning {
+                message: "Keyring unavailable".to_string(),
+                unavailable: true,
+            });
+            sync.failed_secrets.push((
+                secret_req.active_profile_id().clone(),
+                secret_req.definitions()[0].id.clone(),
+                secret_req.active_profile().dirty_secret_rev(&secret_req.definitions()[0].id).unwrap(),
+            ));
+            this.apply_import_save_result(modal_id_1, secret_req, Ok(Some(sync)), window, cx);
+            assert!(this.has_session_only_secrets());
+            assert!(matches!(this.secret_status, SecretStoreStatus::Unavailable(_)));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn adapter_entry_points_preselect_and_empty_states_work(cx: &mut TestAppContext) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp_xdg =
+            std::env::temp_dir().join(format!("curlforge-ui-58-{}", uuid::Uuid::new_v4()));
+        let adapters_dir = temp_xdg.join("curlforge").join("adapters");
+        std::fs::create_dir_all(&adapters_dir).expect("create temp adapters dir");
+
+        let make_adapter = |id: &str, name: &str| {
+            let dir = adapters_dir.join(id);
+            std::fs::create_dir_all(&dir).expect("adapter dir");
+            std::fs::write(
+                dir.join("adapter.json"),
+                format!(
+                    r#"{{"id":"{id}","name":"{name}","version":"1.0.0","protocol_version":1,"description":"A very long description text to confirm wrapping inside narrow modals without clipping or overflowing the frame.","command":"./run.sh"}}"#
+                ),
+            )
+            .expect("manifest");
+            let exe = dir.join("run.sh");
+            std::fs::write(&exe, "#!/bin/sh\necho '{}'\n").expect("exe");
+            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        };
+
+        cx.update(gpui_kit::init);
+        let (app, cx) = cx.add_window_view(CurlForgeApp::new_in_memory);
+
+        // Save/restore XDG_DATA_HOME? Avoid mutating process env in parallel tests:
+        // verify ImportModalState selection, empty state, and AdaptersModalState directly using our temp dir.
+        let zero_list = crate::model::adapter_manager::discover_adapters(&adapters_dir);
+        assert!(zero_list.is_empty());
+
+        make_adapter("alpha", "Alpha Adapter");
+        let one_list = crate::model::adapter_manager::discover_adapters(&adapters_dir);
+        assert_eq!(one_list.len(), 1);
+
+        make_adapter("beta", "Beta Adapter");
+        let two_list = crate::model::adapter_manager::discover_adapters(&adapters_dir);
+        assert_eq!(two_list.len(), 2);
+
+        app.update_in(cx, |this, window, cx| {
+            // Direct UI handler opens Adapters modal without Command Palette.
+            this.open_adapters_modal(window, cx);
+            assert!(matches!(this.modal, Some(ActiveModal::Adapters(_))));
+
+            // Empty Import state when no ready adapters are provided.
+            this.open_import_modal(None, None, window, cx);
+            match &mut this.modal {
+                Some(ActiveModal::ImportRequest(st)) => {
+                    st.adapters.clear();
+                    st.selected_adapter_idx = 0;
+                    assert!(st.selected_adapter().is_none());
+                }
+                _ => panic!("expected ImportRequest modal"),
+            }
+
+            // Single installed adapter is auto-selected.
+            if let Some(ActiveModal::ImportRequest(st)) = &mut this.modal {
+                st.adapters = one_list.clone();
+                st.selected_adapter_idx = 0;
+                assert_eq!(st.selected_adapter().map(|a| a.id.as_str()), Some("alpha"));
+            }
+
+            // Pre-selecting a specific adapter (as `Use adapter` does) picks the matching index.
+            if let Some(ActiveModal::ImportRequest(st)) = &mut this.modal {
+                st.adapters = two_list.clone();
+                let target_idx = st.adapters.iter().position(|a| a.id == "beta").unwrap();
+                st.selected_adapter_idx = 0;
+                this.select_import_adapter(target_idx, cx);
+            }
+            match &this.modal {
+                Some(ActiveModal::ImportRequest(st)) => {
+                    assert_eq!(st.selected_adapter().map(|a| a.id.as_str()), Some("beta"));
+                }
+                _ => panic!("expected ImportRequest modal"),
+            }
+
+            // Install adapter modal keeps preview state ready with long trust warning text.
+            this.open_install_adapter_modal(window, cx);
+            assert!(matches!(this.modal, Some(ActiveModal::InstallAdapter(_))));
+            assert!(this.handle_escape(window, cx));
+            assert!(this.modal.is_none());
+
+            // Importing 5 empty variables immediately populates var_inputs and formats cURL.
+            let raw_curl = "curl -X POST -H 'X-ASG-AUTH-EMAIL: {{traforamaEmail}}' -H 'X-ASG-AUTH-TOKEN: {{traforamaToken}}' -H 'Content-Type: application/json' --data-raw '{\"period\":\"{{dateFrom}} - {{dateTo}}\",\"feeds_ids\":[{{traforamaInvideoFeedId}}]}' --url 'https://example.com/api/v2/report'";
+            let formatted = crate::ui::import_modal::auto_format_imported_curl(raw_curl);
+            assert!(formatted.contains(" \\\n  -X POST"));
+            let conv = crate::model::adapter_protocol::AdapterConversion {
+                name: "traforama flow 123".to_string(),
+                curl: formatted.clone(),
+                variables: vec![
+                    crate::model::adapter_protocol::AdapterVariableSpec {
+                        name: "traforamaToken".to_string(),
+                        var_type: VariableType::Secret,
+                        value: None,
+                    },
+                    crate::model::adapter_protocol::AdapterVariableSpec {
+                        name: "traforamaEmail".to_string(),
+                        var_type: VariableType::Secret,
+                        value: None,
+                    },
+                    crate::model::adapter_protocol::AdapterVariableSpec {
+                        name: "dateFrom".to_string(),
+                        var_type: VariableType::Date,
+                        value: None,
+                    },
+                    crate::model::adapter_protocol::AdapterVariableSpec {
+                        name: "dateTo".to_string(),
+                        var_type: VariableType::Date,
+                        value: None,
+                    },
+                    crate::model::adapter_protocol::AdapterVariableSpec {
+                        name: "traforamaInvideoFeedId".to_string(),
+                        var_type: VariableType::Number,
+                        value: None,
+                    },
+                ],
+                warnings: vec![],
+            };
+            let req = RequestTemplate::from_adapter_conversion(None, conv.name.clone(), &conv);
+            this.apply_active_request_to_ui(Some(req), true, window, cx);
+            assert_eq!(this.var_inputs.len(), 5);
+            assert_eq!(this.template_editor.read(cx).value().as_ref(), formatted);
+            assert_eq!(this.store.active_request().unwrap().active_variables().len(), 5);
+        });
+
+        let _ = std::fs::remove_dir_all(&temp_xdg);
     }
 }

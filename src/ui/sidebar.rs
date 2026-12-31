@@ -1,17 +1,17 @@
-//! Левая панель коллекций и запросов с поиском, виртуализацией (`uniform_list`)
-//! и контекстным меню правой кнопки мыши.
+//! Левая панель коллекций и запросов с поиском, виртуализацией (`uniform_list`),
+//! понятными пустыми состояниями и контекстным меню.
 
 use gpui_kit::{
     App, Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, UniformListScrollHandle, Window,
     assets::IconName as LucideIcon,
     component::{
-        Icon, IconName, Sizable,
+        Icon, IconName,
         button::{Button, ButtonVariants},
         input::{Input, InputState},
         menu::{ContextMenuExt, PopupMenu, PopupMenuItem},
     },
-    div,
+    div, hsla,
     prelude::FluentBuilder,
     px, uniform_list,
 };
@@ -19,12 +19,11 @@ use gpui_kit::{
 use crate::model::{CollectionId, CollectionMeta, RequestId, TreeRow};
 
 use super::app::CurlForgeApp;
-use super::theme::SurfaceColors;
+use super::commands::build_collection_paths;
+use super::components::{empty_state, icon_button, section_header};
+use super::theme::{Metrics, SurfaceColors};
 
-/// Высота одной строки дерева коллекций/запросов в пикселях (для `uniform_list`).
-const TREE_ROW_HEIGHT_PX: f32 = 28.0;
-
-/// Контекстные данные для рендера левой панели `REQUESTS`.
+/// Контекстные данные для рендера левой панели `Requests`.
 pub struct SidebarRenderInput<'a> {
     pub colors: &'a SurfaceColors,
     pub rows: Vec<TreeRow>,
@@ -33,6 +32,7 @@ pub struct SidebarRenderInput<'a> {
     pub search_input: &'a Entity<InputState>,
     pub scroll_handle: &'a UniformListScrollHandle,
     pub request_count: usize,
+    pub adapter_count: usize,
     pub storage_label: SharedString,
 }
 
@@ -49,6 +49,7 @@ pub fn render_sidebar(
     let scroll_handle = input.scroll_handle.clone();
     let rows_for_list = input.rows;
     let request_count = input.request_count;
+    let adapter_count = input.adapter_count;
     let storage_label = input.storage_label;
     let app_entity = cx.entity().downgrade();
 
@@ -59,42 +60,48 @@ pub fn render_sidebar(
         .flex_col()
         .child(
             div()
-                .h(px(36.0))
+                .h(px(Metrics::PANEL_HEADER_H))
                 .flex_none()
-                .px(px(10.0))
+                .px(px(Metrics::SPACE_3))
+                .bg(colors.panel_header_bg)
                 .border_b_1()
-                .border_color(colors.border)
+                .border_color(colors.separator)
                 .flex()
                 .items_center()
                 .justify_between()
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(colors.text_muted)
-                        .child("REQUESTS"),
-                )
+                .gap(px(Metrics::SPACE_2))
+                .child(section_header("REQUESTS", Some(request_count), &colors))
                 .child(
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(2.0))
+                        .gap(px(Metrics::SPACE_1))
                         .child(
-                            Button::new("new-collection-btn")
-                                .ghost()
-                                .xsmall()
-                                .icon(LucideIcon::FolderPlus)
-                                .tooltip("New collection")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.open_create_collection(None, window, cx);
-                                })),
+                            icon_button(
+                                "import-request-btn",
+                                LucideIcon::Download,
+                                "Import request with adapter",
+                            )
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    this.open_import_modal(None, None, window, cx);
+                                },
+                            )),
                         )
                         .child(
-                            Button::new("new-request-btn")
-                                .ghost()
-                                .xsmall()
-                                .icon(IconName::Plus)
-                                .tooltip("New request (Ctrl+N)")
+                            icon_button(
+                                "new-collection-btn",
+                                LucideIcon::FolderPlus,
+                                "New collection",
+                            )
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    this.open_create_collection(None, window, cx);
+                                },
+                            )),
+                        )
+                        .child(
+                            icon_button("new-request-btn", IconName::Plus, "New request (Ctrl+N)")
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.create_new_request_in(None, window, cx);
                                 })),
@@ -104,32 +111,79 @@ pub fn render_sidebar(
         .child(
             div()
                 .flex_none()
-                .px(px(8.0))
-                .py(px(6.0))
+                .px(px(Metrics::SPACE_2))
+                .py(px(Metrics::SPACE_2))
                 .border_b_1()
-                .border_color(colors.border)
-                .child(Input::new(&search_input).xsmall().cleanable(true)),
+                .border_color(colors.separator)
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(Input::new(&search_input).cleanable(true))
+                .child(
+                    Button::new("sidebar-import-request-btn")
+                        .secondary()
+                        .w_full()
+                        .h(px(Metrics::CONTROL_H))
+                        .icon(LucideIcon::Download)
+                        .label("Import request")
+                        .tooltip("Convert an external config into a cURL request using an adapter")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_import_modal(None, None, window, cx);
+                        })),
+                ),
         )
         .child(if total_rows == 0 {
             div()
                 .flex_1()
-                .p(px(14.0))
+                .min_h_0()
                 .flex()
                 .flex_col()
                 .items_center()
                 .justify_center()
-                .gap(px(6.0))
-                .text_center()
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(colors.text_muted)
-                        .child(if request_count == 0 {
-                            "No saved requests yet."
-                        } else {
-                            "No matching requests."
-                        }),
-                )
+                .child(if request_count == 0 {
+                    empty_state(
+                        LucideIcon::Folder,
+                        "No saved requests",
+                        "Create a request or organize your work into collections.",
+                        &colors,
+                    )
+                    .child(
+                        div()
+                            .pt(px(Metrics::SPACE_2))
+                            .flex()
+                            .items_center()
+                            .gap(px(Metrics::SPACE_2))
+                            .child(
+                                Button::new("sidebar-empty-new-req")
+                                    .primary()
+                                    .h(px(Metrics::CONTROL_H))
+                                    .icon(IconName::Plus)
+                                    .label("New request")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.create_new_request_in(None, window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("sidebar-empty-import-req")
+                                    .ghost()
+                                    .h(px(Metrics::CONTROL_H))
+                                    .icon(LucideIcon::Download)
+                                    .label("Import")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_import_modal(None, None, window, cx);
+                                    })),
+                            ),
+                    )
+                    .into_any_element()
+                } else {
+                    empty_state(
+                        LucideIcon::Search,
+                        "No matches found",
+                        "Try another search query or clear the filter.",
+                        &colors,
+                    )
+                    .into_any_element()
+                })
                 .into_any_element()
         } else {
             let view = cx.entity().clone();
@@ -137,8 +191,8 @@ pub fn render_sidebar(
                 .id("requests-tree-container")
                 .flex_1()
                 .min_h_0()
-                .px(px(4.0))
-                .py(px(4.0))
+                .px(px(Metrics::SPACE_1))
+                .py(px(Metrics::SPACE_1))
                 .child(
                     uniform_list(
                         "requests-tree-list",
@@ -200,18 +254,91 @@ pub fn render_sidebar(
         })
         .child(
             div()
+                .id("sidebar-adapters-btn")
+                .h(px(36.0))
                 .flex_none()
-                .px(px(10.0))
-                .py(px(7.0))
+                .px(px(Metrics::SPACE_3))
                 .border_t_1()
-                .border_color(colors.border)
+                .border_color(colors.separator)
+                .bg(colors.panel_header_bg)
+                .cursor_pointer()
                 .flex()
                 .items_center()
                 .justify_between()
-                .text_xs()
+                .gap(px(Metrics::SPACE_2))
+                .hover(|s| s.bg(colors.hover_row))
+                .active(|s| s.bg(colors.pressed_row))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.open_adapters_modal(window, cx);
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(Metrics::SPACE_2))
+                        .min_w_0()
+                        .child(
+                            Icon::new(LucideIcon::Puzzle)
+                                .size(px(Metrics::ICON_SM))
+                                .text_color(colors.accent_text)
+                                .flex_none(),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(Metrics::FONT_SECONDARY))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(colors.text_primary)
+                                .truncate()
+                                .child("Adapters"),
+                        )
+                        .child(
+                            div()
+                                .px(px(6.0))
+                                .py(px(1.0))
+                                .rounded(px(Metrics::RADIUS_SM))
+                                .bg(if adapter_count > 0 {
+                                    colors.accent_soft
+                                } else {
+                                    colors.active_row
+                                })
+                                .text_size(px(Metrics::FONT_CAPTION))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(if adapter_count > 0 {
+                                    colors.accent_text
+                                } else {
+                                    colors.text_muted
+                                })
+                                .child(adapter_count.to_string()),
+                        ),
+                )
+                .child(
+                    Icon::new(LucideIcon::ChevronRight)
+                        .size(px(14.0))
+                        .text_color(colors.text_muted)
+                        .flex_none(),
+                ),
+        )
+        .child(
+            div()
+                .h(px(Metrics::STATUS_BAR_H))
+                .flex_none()
+                .px(px(Metrics::SPACE_3))
+                .border_t_1()
+                .border_color(colors.separator)
+                .flex()
+                .items_center()
+                .justify_between()
+                .text_size(px(Metrics::FONT_CAPTION))
                 .text_color(colors.text_muted)
                 .child(storage_label)
-                .child(format!("{request_count}")),
+                .child(format!(
+                    "{request_count} {}",
+                    if request_count == 1 {
+                        "request"
+                    } else {
+                        "requests"
+                    }
+                )),
         )
 }
 
@@ -225,31 +352,32 @@ fn render_collection_row(
     request_count: usize,
     colors: &SurfaceColors,
     all_cols: &[CollectionMeta],
-    view: &Entity<CurlForgeApp>,
+    _view: &Entity<CurlForgeApp>,
     app_weak: &gpui_kit::WeakEntity<CurlForgeApp>,
     _cx: &App,
 ) -> impl IntoElement {
-    let indent = px(6.0 + (depth.min(8) as f32) * 14.0);
+    let indent = px(8.0 + (depth.min(8) as f32) * 16.0);
     let id_click = id.clone();
     let id_menu = id.clone();
     let name_menu = name.clone();
     let app_click = app_weak.clone();
     let app_menu = app_weak.clone();
     let cols_for_menu = all_cols.to_vec();
-    let _ = view;
 
     div()
         .id(("col-row", idx))
-        .h(px(TREE_ROW_HEIGHT_PX))
+        .h(px(Metrics::TREE_ROW_H))
         .w_full()
         .pl(indent)
-        .pr(px(6.0))
-        .rounded(px(5.0))
+        .pr(px(Metrics::SPACE_2))
+        .rounded(px(Metrics::RADIUS_MD))
         .flex()
         .items_center()
         .justify_between()
+        .gap(px(Metrics::SPACE_2))
         .cursor_pointer()
         .hover(|s| s.bg(colors.hover_row))
+        .active(|s| s.bg(colors.pressed_row))
         .on_click(move |_, _, cx| {
             let _ = app_click.update(cx, |this, cx| {
                 this.toggle_collection_expanded(id_click.clone(), cx);
@@ -266,11 +394,13 @@ fn render_collection_row(
                     cx,
                 );
                 let id_new_req = id_menu.clone();
+                let id_import = id_menu.clone();
                 let id_new_sub = id_menu.clone();
                 let id_rename = id_menu.clone();
                 let name_rename = name_menu.clone();
                 let id_delete = id_menu.clone();
                 let a1 = app_menu.clone();
+                let a_imp = app_menu.clone();
                 let a2 = app_menu.clone();
                 let a3 = app_menu.clone();
                 let a4 = app_menu.clone();
@@ -281,6 +411,15 @@ fn render_collection_row(
                         .on_click(move |_, window, cx| {
                             let _ = a1.update(cx, |this, cx| {
                                 this.create_new_request_in(Some(id_new_req.clone()), window, cx);
+                            });
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new("Import request here…")
+                        .icon(LucideIcon::Download)
+                        .on_click(move |_, window, cx| {
+                            let _ = a_imp.update(cx, |this, cx| {
+                                this.open_import_modal(Some(id_import.clone()), None, window, cx);
                             });
                         }),
                 )
@@ -328,15 +467,16 @@ fn render_collection_row(
             div()
                 .flex()
                 .items_center()
-                .gap(px(5.0))
+                .gap(px(6.0))
                 .min_w_0()
+                .flex_1()
                 .child(
                     Icon::new(if is_expanded {
                         LucideIcon::ChevronDown
                     } else {
                         LucideIcon::ChevronRight
                     })
-                    .size(px(12.0))
+                    .size(px(15.0))
                     .text_color(colors.text_muted),
                 )
                 .child(
@@ -345,12 +485,12 @@ fn render_collection_row(
                     } else {
                         LucideIcon::Folder
                     })
-                    .size(px(13.0))
+                    .size(px(Metrics::ICON_SM))
                     .text_color(colors.text_secondary),
                 )
                 .child(
                     div()
-                        .text_xs()
+                        .text_size(px(Metrics::FONT_SECONDARY))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(colors.text_primary)
                         .truncate()
@@ -360,7 +500,10 @@ fn render_collection_row(
         .when(request_count > 0, |el| {
             el.child(
                 div()
-                    .text_xs()
+                    .px(px(5.0))
+                    .rounded(px(Metrics::RADIUS_SM))
+                    .bg(colors.app_bg)
+                    .text_size(px(11.0))
                     .text_color(colors.text_muted)
                     .child(request_count.to_string()),
             )
@@ -381,7 +524,7 @@ fn render_request_row(
     app_weak: &gpui_kit::WeakEntity<CurlForgeApp>,
     _cx: &App,
 ) -> impl IntoElement {
-    let indent = px(8.0 + (depth.min(8) as f32) * 14.0);
+    let indent = px(10.0 + (depth.min(8) as f32) * 16.0);
     let id_click = id.clone();
     let id_menu = id.clone();
     let name_menu = name.clone();
@@ -391,21 +534,28 @@ fn render_request_row(
 
     div()
         .id(("req-row", idx))
-        .h(px(TREE_ROW_HEIGHT_PX))
+        .h(px(Metrics::TREE_ROW_H))
         .w_full()
         .pl(indent)
-        .pr(px(8.0))
-        .rounded(px(5.0))
+        .pr(px(Metrics::SPACE_2))
+        .rounded(px(Metrics::RADIUS_MD))
         .flex()
         .items_center()
         .justify_between()
         .cursor_pointer()
-        .when(is_active, |el| {
-            el.bg(colors.active_row)
-                .border_l_2()
-                .border_color(colors.accent)
+        .border_l_2()
+        .border_color(if is_active {
+            colors.accent
+        } else {
+            hsla(0.0, 0.0, 0.0, 0.0)
+        })
+        .bg(if is_active {
+            colors.active_row
+        } else {
+            hsla(0.0, 0.0, 0.0, 0.0)
         })
         .when(!is_active, |el| el.hover(|s| s.bg(colors.hover_row)))
+        .active(|s| s.bg(colors.pressed_row))
         .on_click(move |_, window, cx| {
             let _ = app_click.update(cx, |this, cx| {
                 this.select_request(id_click.clone(), window, cx);
@@ -472,14 +622,23 @@ fn render_request_row(
             div()
                 .flex()
                 .items_center()
-                .gap(px(6.0))
+                .gap(px(Metrics::SPACE_2))
                 .min_w_0()
+                .flex_1()
                 .child(
                     div()
-                        .text_xs()
+                        .px(px(5.0))
+                        .py(px(1.0))
+                        .rounded(px(Metrics::RADIUS_SM))
+                        .bg(if is_active {
+                            colors.accent_soft
+                        } else {
+                            colors.app_bg
+                        })
+                        .text_size(px(10.0))
                         .font_weight(FontWeight::BOLD)
                         .text_color(if is_active {
-                            colors.accent
+                            colors.accent_text
                         } else {
                             colors.text_muted
                         })
@@ -487,7 +646,12 @@ fn render_request_row(
                 )
                 .child(
                     div()
-                        .text_xs()
+                        .text_size(px(Metrics::FONT_SECONDARY))
+                        .font_weight(if is_active {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::NORMAL
+                        })
                         .truncate()
                         .text_color(if is_active {
                             colors.text_primary
@@ -587,28 +751,8 @@ fn valid_collection_move_targets(
 
 /// Формирует отсортированный список `(CollectionId, "Parent / Child")` для подменю Move.
 fn sorted_collection_paths(all_cols: &[CollectionMeta]) -> Vec<(CollectionId, String)> {
-    let by_id: std::collections::HashMap<&CollectionId, &CollectionMeta> =
-        all_cols.iter().map(|c| (&c.id, c)).collect();
-    let mut out = Vec::with_capacity(all_cols.len());
-    for col in all_cols {
-        let mut parts = vec![col.name.as_str()];
-        let mut cur = col.parent_id.as_ref();
-        let mut guard = 0;
-        while let Some(pid) = cur {
-            if guard > 32 {
-                break;
-            }
-            guard += 1;
-            if let Some(parent) = by_id.get(pid) {
-                parts.push(parent.name.as_str());
-                cur = parent.parent_id.as_ref();
-            } else {
-                break;
-            }
-        }
-        parts.reverse();
-        out.push((col.id.clone(), parts.join(" / ")));
-    }
+    let mut out: Vec<(CollectionId, String)> =
+        build_collection_paths(all_cols).into_iter().collect();
     out.sort_by_key(|a| a.1.to_lowercase());
     out
 }

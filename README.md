@@ -4,10 +4,12 @@ A lightweight native desktop application for Linux (Wayland-first) built with **
 
 ## Status
 
-**Stage 4 (current):** Standard `serde_json`/`quick-xml` response parsing (replacing the custom Stage 2 parsers), persistent execution history in SQLite + private body files, configurable retention/pruning/pinning, `History & Storage` settings, `Response | History` toggle with snapshot viewer & safe restore, and background `Text Diff` (`similar`) / exact `JSON Diff`.
+**Stage 5.7 (current):** Hardened external adapter system (`src/model/adapter_protocol.rs`, `src/model/adapter_runner.rs`, `src/model/adapter_manager.rs`, `src/ui/adapters_view.rs`, `src/ui/import_modal.rs`), built on top of Stage 1–5: full-lifecycle process timeout/cancellation across I/O drain, symlink/special-file rejection on install, app-owned async import saves surviving dialog close, early secret redaction across diagnostics, unified Graphite Dark design system (`src/ui/theme.rs`, `docs/design-system.md`), layered `Escape` & `focus_trap`, Quick Search (`Ctrl+P`), Command Palette (`Ctrl+Shift+P`), tabbed Settings (`Ctrl+,`), and History/Diff views.
 
-Not yet implemented (out of scope for Stage 4):
-- External adapters, Postman/Bruno import, collection export, cloud sync, global environments, built-in AI, scheduled runs, charts, monitoring/alerts, structural XML diff, array key matching
+See [docs/adapter-protocol.md](docs/adapter-protocol.md) for the adapter specification and [`examples/adapters/kv-example/`](examples/adapters/kv-example/) for a minimal runnable example.
+
+Not yet implemented (out of scope for MVP):
+- Adapter marketplace/auto-update/sandboxing, batch import, Postman/Bruno import, collection export, cloud sync, global environments, built-in AI, scheduled runs, charts, monitoring/alerts, structural XML diff, array key matching
 
 ## Current Features
 
@@ -61,6 +63,7 @@ CurlForge follows the XDG Base Directory Specification:
 - `$XDG_DATA_HOME/curlforge/curlforge.sqlite3` (when `XDG_DATA_HOME` is set to an absolute path)
 - `~/.local/share/curlforge/curlforge.sqlite3` (fallback)
 - `$XDG_DATA_HOME/curlforge/history/<run_id>.body` (raw saved response bodies, directory mode `0700`, file mode `0600`)
+- `$XDG_DATA_HOME/curlforge/adapters/<id>/` (installed external adapters, directory mode `0700`)
 
 The data directory is created with mode `0700`, and the SQLite database file (plus `-wal`/`-shm` sidecars) and history body files are restricted to mode `0600`.
 Database schema uses versioned sequential migrations inside transactions (`PRAGMA user_version = 2` + `schema_migrations`).
@@ -90,16 +93,25 @@ If a database has a newer schema version or is corrupted, CurlForge shows an err
 
 | Shortcut | Action |
 | --- | --- |
-| `Ctrl+Enter` | Send HTTP request |
+| `Esc` | Close top overlay, modal, editor search, or return from History detail/diff |
+| `Ctrl+Enter` | Send HTTP request (disabled while a modal or overlay is open) |
 | `Ctrl+S` | Save pending changes immediately |
+| `Ctrl+N` | Create a new request |
+| `Ctrl+P` | Quick search saved requests (name & collection path) |
+| `Ctrl+Shift+P` | Open command palette |
+| `Ctrl+F` | Find in the active editor or response |
 | `Ctrl+Shift+F` | Format cURL command (undoable) |
 | `Ctrl+Shift+E` | Create variable from selection |
 | `Ctrl+Shift+C` | Copy current view (`Template` or `Resolved`) |
-| `Ctrl+N` | Create a new request |
 | `Ctrl+B` | Toggle Requests panel |
 | `Ctrl+Shift+B` | Toggle Variables panel |
-| `Ctrl+F` | Find in the focused editor |
 | `Ctrl+Z` / `Ctrl+Shift+Z` / `Ctrl+Y` | Undo / Redo |
+| `F2` | Rename active request |
+| `F6` | Cycle focus between workspace panels |
+| `Shift+F10` | Open contextual command actions |
+| `Ctrl+,` | Open Settings (`Appearance`, `Keyboard shortcuts`, `History & Storage`, `About`) |
+
+See [docs/design-system.md](docs/design-system.md) for the UI token, sizing, and focus-management specification.
 
 ## Dependencies
 

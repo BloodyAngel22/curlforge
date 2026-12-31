@@ -7,23 +7,19 @@ use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use gpui_kit::{
-    AppContext as _, ClipboardItem, Context, FontWeight, InteractiveElement, ParentElement,
+    AppContext as _, ClipboardItem, Context, FocusHandle, ParentElement,
     StatefulInteractiveElement, Styled, Window,
     assets::IconName as LucideIcon,
     component::{
-        Disableable, Icon, Sizable,
         button::{Button, ButtonVariants},
-        input::{Input, InputState},
+        input::InputState,
     },
-    div, hsla,
-    prelude::FluentBuilder,
-    px, rgb,
+    div, px,
 };
 
 use crate::model::{
     CollectionId, RequestId, RequestSavePayload,
     diff::{DiffMode, compute_json_diff, compute_text_diff},
-    format_byte_size,
     history::{
         CompletedHistoryRun, ExecutionSnapshot, HistoryCount, HistoryFilter, HistoryRunDetail,
         HistorySettings, HistoryStorageStats, SnapshotRestoreCompatibility,
@@ -34,11 +30,12 @@ use crate::model::{
 };
 
 use super::app::{ActiveModal, CurlForgeApp};
+use super::components::{checkbox_row, modal_shell};
 use super::history_view::{HistoryDetailTab, ResponsePaneMode};
 use super::response_view::{
     PrettyState, ResponseViewMode, TreeState, build_pretty_payload, build_tree_state,
 };
-use super::theme::SurfaceColors;
+use super::theme::{Metrics, SurfaceColors};
 
 /// Сколько строк истории запрашивать за один раз для виртуального списка.
 const HISTORY_PAGE_LIMIT: usize = 500;
@@ -806,6 +803,19 @@ impl CurlForgeApp {
             "Restored snapshot values into the active profile. Request was not sent automatically."
         };
         self.set_status(msg, cx);
+        self.show_toast(
+            if detail.has_omitted_secrets() {
+                super::components::ToastKind::Warning
+            } else {
+                super::components::ToastKind::Success
+            },
+            if detail.has_omitted_secrets() {
+                "Snapshot restored (check Secret values)."
+            } else {
+                "Snapshot restored."
+            },
+            cx,
+        );
         cx.notify();
     }
 
@@ -1140,9 +1150,19 @@ impl CurlForgeApp {
                             }
                         }
                         app.set_status(format!("Deleted {deleted} history run(s)."), cx);
+                        app.show_toast(
+                            super::components::ToastKind::Success,
+                            format!("History cleared ({deleted} run(s))."),
+                            cx,
+                        );
                     }
                     Some(Err(err)) => {
                         app.set_status(format!("Failed to clear history: {err}"), cx);
+                        app.show_toast(
+                            super::components::ToastKind::Error,
+                            format!("Failed to clear history: {err}"),
+                            cx,
+                        );
                     }
                     None => {
                         app.set_status("Storage worker disconnected.".to_string(), cx);
@@ -1164,11 +1184,27 @@ impl CurlForgeApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_settings_modal(
+            super::settings_view::SettingsTab::HistoryStorage,
+            window,
+            cx,
+        );
+    }
+
+    /// Открывает единое окно настроек на выбранной вкладке.
+    pub(super) fn open_settings_modal(
+        &mut self,
+        initial_tab: super::settings_view::SettingsTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.history_ui.settings_loading {
             return;
         }
+        self.capture_focus_before_overlay(window, cx);
         let Some(worker) = &self.storage else {
             self.show_history_settings_modal(
+                initial_tab,
                 HistorySettings::default(),
                 HistoryStorageStats::default(),
                 window,
@@ -1194,7 +1230,7 @@ impl CurlForgeApp {
                 app.history_ui.settings_loading = false;
                 match res {
                     Some(Ok((settings, stats))) => {
-                        app.show_history_settings_modal(settings, stats, window, cx);
+                        app.show_history_settings_modal(initial_tab, settings, stats, window, cx);
                     }
                     Some(Err(err)) => {
                         app.set_status(format!("Failed to load history settings: {err}"), cx);
@@ -1212,6 +1248,7 @@ impl CurlForgeApp {
 
     fn show_history_settings_modal(
         &mut self,
+        tab: super::settings_view::SettingsTab,
         settings: HistorySettings,
         stats: HistoryStorageStats,
         window: &mut Window,
@@ -1246,7 +1283,9 @@ impl CurlForgeApp {
             s
         });
 
+        self.modal_focus_handle.focus(window, cx);
         self.modal = Some(ActiveModal::HistorySettings {
+            tab,
             enabled: settings.enabled,
             save_bodies: settings.save_bodies,
             max_age_input,
@@ -1405,388 +1444,158 @@ impl CurlForgeApp {
     }
 }
 
-/// Рендерит компактное модальное окно `History & Storage` настроек.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn render_history_settings_modal(
-    colors: &SurfaceColors,
-    enabled: bool,
-    save_bodies: bool,
-    max_age_input: &gpui_kit::Entity<InputState>,
-    max_runs_input: &gpui_kit::Entity<InputState>,
-    max_mib_input: &gpui_kit::Entity<InputState>,
-    stats: HistoryStorageStats,
-    error: Option<String>,
-    saving: bool,
-    cx: &mut Context<CurlForgeApp>,
-) -> gpui_kit::Div {
-    type ToggleAction = Box<dyn Fn(&mut CurlForgeApp, &mut Context<CurlForgeApp>)>;
-    let toggle_row =
-        |id: &'static str, label: &'static str, active: bool, on_toggle: ToggleAction| {
-            div()
-                .id(id)
-                .flex()
-                .items_center()
-                .gap(px(8.0))
-                .cursor_pointer()
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    on_toggle(this, cx);
-                }))
-                .child(
-                    div()
-                        .w(px(14.0))
-                        .h(px(14.0))
-                        .rounded(px(3.0))
-                        .border_1()
-                        .border_color(if active { colors.accent } else { colors.border })
-                        .bg(if active {
-                            colors.accent_soft
-                        } else {
-                            hsla(0.0, 0.0, 0.0, 0.0)
-                        })
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .when(active, |el| {
-                            el.child(
-                                Icon::new(gpui_kit::component::IconName::Check)
-                                    .size(px(10.0))
-                                    .text_color(colors.accent),
-                            )
-                        }),
-                )
-                .child(div().text_xs().text_color(colors.text_primary).child(label))
-        };
-
-    div()
-        .w(px(440.0))
-        .p(px(16.0))
-        .rounded(px(10.0))
-        .bg(colors.elevated_bg)
-        .border_1()
-        .border_color(colors.border)
-        .shadow_lg()
-        .flex()
-        .flex_col()
-        .gap(px(10.0))
-        .child(
-            div()
-                .text_sm()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(colors.text_primary)
-                .child("History & Storage"),
-        )
-        .child(toggle_row(
-            "hs-toggle-enabled",
-            "Save execution history locally",
-            enabled,
-            Box::new(|app, cx| {
-                if let Some(ActiveModal::HistorySettings {
-                    enabled: cur_enabled,
-                    ..
-                }) = &mut app.modal
-                {
-                    *cur_enabled = !*cur_enabled;
-                }
-                cx.notify();
-            }),
-        ))
-        .child(toggle_row(
-            "hs-toggle-bodies",
-            "Save response bodies to disk (raw bytes)",
-            save_bodies,
-            Box::new(|app, cx| {
-                if let Some(ActiveModal::HistorySettings {
-                    save_bodies: cur_save_bodies,
-                    ..
-                }) = &mut app.modal
-                {
-                    *cur_save_bodies = !*cur_save_bodies;
-                }
-                cx.notify();
-            }),
-        ))
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(6.0))
-                .child(field_row(colors, "Max age (days, empty = off)", max_age_input))
-                .child(field_row(
-                    colors,
-                    "Max runs / request (empty = off)",
-                    max_runs_input,
-                ))
-                .child(field_row(
-                    colors,
-                    "Max total size (MiB, empty = off)",
-                    max_mib_input,
-                )),
-        )
-        .child(
-            div()
-                .p(px(8.0))
-                .rounded(px(5.0))
-                .bg(colors.editor_bg)
-                .border_1()
-                .border_color(colors.border)
-                .flex()
-                .flex_col()
-                .gap(px(3.0))
-                .child(
-                    div().text_xs().text_color(colors.text_secondary).child(format!(
-                        "Logical usage: {} across {} run(s) ({} pinned). Does not measure SQLite file overhead.",
-                        format_byte_size(stats.logical_bytes as usize),
-                        stats.total_runs,
-                        stats.pinned_runs
-                    )),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(colors.warning)
-                        .child("Privacy note: History files are stored locally unencrypted (mode 0600). Secret variable values and known secret tokens in metadata/URLs are excluded, while raw response bodies, templates, and plain variables are saved as-is."),
-                ),
-        )
-        .when_some(error, |el, msg| {
-            el.child(div().text_xs().text_color(colors.danger).child(msg))
-        })
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(
-                    Button::new("hs-clear-all")
-                        .danger()
-                        .ghost()
-                        .xsmall()
-                        .disabled(stats.total_runs == 0 || saving)
-                        .icon(LucideIcon::Trash)
-                        .label("Clear all…")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.open_clear_all_history_modal(cx);
-                        })),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.0))
-                        .child(
-                            Button::new("hs-cancel")
-                                .ghost()
-                                .small()
-                                .label("Cancel")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.close_modal(window, cx);
-                                })),
-                        )
-                        .child(
-                            Button::new("hs-save")
-                                .primary()
-                                .small()
-                                .disabled(saving)
-                                .label(if saving { "Saving…" } else { "Save" })
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.submit_history_settings(window, cx);
-                                })),
-                        ),
-                ),
-        )
-}
-
-fn field_row(
-    colors: &SurfaceColors,
-    label: &'static str,
-    input: &gpui_kit::Entity<InputState>,
-) -> gpui_kit::Div {
-    div()
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(px(10.0))
-        .child(
-            div()
-                .text_xs()
-                .text_color(colors.text_secondary)
-                .child(label),
-        )
-        .child(div().w(px(110.0)).child(Input::new(input).small()))
-}
-
 /// Рендерит окно выбора судьбы секретов при восстановлении совместимого снимка.
 pub(super) fn render_confirm_restore_secrets_modal(
     colors: &SurfaceColors,
+    focus_handle: &FocusHandle,
     detail: HistoryRunDetail,
     cx: &mut Context<CurlForgeApp>,
-) -> gpui_kit::Div {
+) -> gpui_kit::AnyElement {
     let detail_keep = detail.clone();
     let detail_clear = detail;
-    div()
-        .w(px(430.0))
-        .p(px(16.0))
-        .rounded(px(10.0))
-        .bg(colors.elevated_bg)
-        .border_1()
-        .border_color(colors.border)
-        .shadow_lg()
-        .flex()
-        .flex_col()
-        .gap(px(12.0))
-        .child(
-            div()
-                .text_sm()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(colors.text_primary)
-                .child("Restore snapshot with Secret variables"),
-        )
-        .child(
-            div()
-                .text_xs()
-                .text_color(colors.text_secondary)
-                .child("Historical Secret values are not stored in history. Non-secret parameters will be restored into the active profile. Choose how to handle current Secret variables:"),
-        )
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_end()
-                .gap(px(6.0))
-                .child(
-                    Button::new("restore-sec-cancel")
-                        .ghost()
-                        .small()
-                        .label("Cancel")
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.close_modal(window, cx);
-                        })),
-                )
-                .child(
-                    Button::new("restore-sec-clear")
-                        .danger()
-                        .small()
-                        .label("Clear secrets")
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.apply_restore_to_active_profile(&detail_clear, true, window, cx);
-                        })),
-                )
-                .child(
-                    Button::new("restore-sec-keep")
-                        .primary()
-                        .small()
-                        .label("Keep current secrets")
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.apply_restore_to_active_profile(&detail_keep, false, window, cx);
-                        })),
-                ),
-        )
+    modal_shell(
+        "confirm-restore-secrets-dialog",
+        focus_handle,
+        460.0,
+        "Restore snapshot with Secret variables",
+        Some(LucideIcon::ShieldAlert),
+        colors.warning,
+        colors,
+        cx.listener(|this, _, window, cx| {
+            this.close_modal(window, cx);
+        }),
+        div()
+            .text_size(px(Metrics::FONT_SECONDARY))
+            .text_color(colors.text_secondary)
+            .child("Historical Secret values are not stored in history. Non-secret parameters will be restored into the active profile. Choose how to handle current Secret variables:"),
+        div()
+            .flex()
+            .items_center()
+            .gap(px(Metrics::SPACE_2))
+            .child(
+                Button::new("restore-sec-cancel")
+                    .ghost()
+                    .h(px(Metrics::PRIMARY_BTN_H))
+                    .label("Cancel")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.close_modal(window, cx);
+                    })),
+            )
+            .child(
+                Button::new("restore-sec-clear")
+                    .danger()
+                    .h(px(Metrics::PRIMARY_BTN_H))
+                    .label("Clear secrets")
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.apply_restore_to_active_profile(&detail_clear, true, window, cx);
+                    })),
+            )
+            .child(
+                Button::new("restore-sec-keep")
+                    .primary()
+                    .h(px(Metrics::PRIMARY_BTN_H))
+                    .label("Keep current secrets")
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.apply_restore_to_active_profile(&detail_keep, false, window, cx);
+                    })),
+            ),
+    )
 }
 
 /// Рендерит окно подтверждения удаления запроса с предупреждением об истории.
 pub(super) fn render_confirm_delete_request_modal(
     colors: &SurfaceColors,
+    focus_handle: &FocusHandle,
     request_id: RequestId,
     name: &str,
     history_count: HistoryCount,
     cx: &mut Context<CurlForgeApp>,
-) -> gpui_kit::Div {
+) -> gpui_kit::AnyElement {
     let pin_note = if history_count.pinned > 0 {
         format!(" (including {} pinned)", history_count.pinned)
     } else {
         String::new()
     };
-    div()
-        .w(px(400.0))
-        .p(px(16.0))
-        .rounded(px(10.0))
-        .bg(colors.elevated_bg)
-        .border_1()
-        .border_color(colors.border)
-        .shadow_lg()
-        .flex()
-        .flex_col()
-        .gap(px(12.0))
-        .child(
-            div()
-                .text_sm()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(colors.text_primary)
-                .child(format!("Delete request '{name}'?")),
-        )
-        .child(
-            div()
-                .text_xs()
-                .text_color(colors.text_secondary)
-                .child(format!(
-                    "This will permanently delete the request, its profiles, secrets, and {} saved execution history run(s){pin_note}.",
-                    history_count.total
-                )),
-        )
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_end()
-                .gap(px(6.0))
-                .child(
-                    Button::new("del-req-cancel")
-                        .ghost()
-                        .small()
-                        .label("Cancel")
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.close_modal(window, cx);
-                        })),
-                )
-                .child(
-                    Button::new("del-req-confirm")
-                        .danger()
-                        .small()
-                        .label("Delete")
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.delete_request(request_id.clone(), window, cx);
-                        })),
-                ),
-        )
+    modal_shell(
+        "confirm-delete-request-dialog",
+        focus_handle,
+        440.0,
+        format!("Delete request '{name}'?"),
+        Some(LucideIcon::Trash),
+        colors.danger,
+        colors,
+        cx.listener(|this, _, window, cx| {
+            this.close_modal(window, cx);
+        }),
+        div()
+            .text_size(px(Metrics::FONT_SECONDARY))
+            .text_color(colors.text_secondary)
+            .child(format!(
+                "This will permanently delete the request, its profiles, secrets, and {} saved execution history run(s){pin_note}.",
+                history_count.total
+            )),
+        div()
+            .flex()
+            .items_center()
+            .gap(px(Metrics::SPACE_2))
+            .child(
+                Button::new("del-req-cancel")
+                    .secondary()
+                    .h(px(Metrics::PRIMARY_BTN_H))
+                    .label("Cancel")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.close_modal(window, cx);
+                    })),
+            )
+            .child(
+                Button::new("del-req-confirm")
+                    .danger()
+                    .h(px(Metrics::PRIMARY_BTN_H))
+                    .label("Delete request")
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.delete_request(request_id.clone(), window, cx);
+                    })),
+            ),
+    )
 }
 
-/// Рендерит окно подтверждения массовой очистки истории с флагом `Include pinned`.
+/// Рендерит окно подтверждения массовой очистки истории с флагом `Also delete pinned runs`.
 pub(super) fn render_confirm_clear_history_modal(
     colors: &SurfaceColors,
+    focus_handle: &FocusHandle,
     scope_title: String,
     include_pinned: bool,
     cx: &mut Context<CurlForgeApp>,
-) -> gpui_kit::Div {
-    div()
-        .w(px(400.0))
-        .p(px(16.0))
-        .rounded(px(10.0))
-        .bg(colors.elevated_bg)
-        .border_1()
-        .border_color(colors.border)
-        .shadow_lg()
-        .flex()
-        .flex_col()
-        .gap(px(12.0))
-        .child(
-            div()
-                .text_sm()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(colors.text_primary)
-                .child(scope_title),
-        )
-        .child(
-            div()
-                .text_xs()
-                .text_color(colors.text_secondary)
-                .child("Pinned runs are kept by default unless you enable the option below."),
-        )
-        .child(
-            div()
-                .id("clear-hist-include-pinned")
-                .flex()
-                .items_center()
-                .gap(px(8.0))
-                .cursor_pointer()
+) -> gpui_kit::AnyElement {
+    modal_shell(
+        "confirm-clear-history-dialog",
+        focus_handle,
+        440.0,
+        scope_title,
+        Some(LucideIcon::Trash),
+        colors.danger,
+        colors,
+        cx.listener(|this, _, window, cx| {
+            this.close_modal(window, cx);
+        }),
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(Metrics::SPACE_2))
+            .child(
+                div()
+                    .text_size(px(Metrics::FONT_SECONDARY))
+                    .text_color(colors.text_secondary)
+                    .child("Pinned runs are kept by default unless you enable the option below."),
+            )
+            .child(
+                checkbox_row(
+                    "clear-hist-include-pinned",
+                    "Also delete pinned runs",
+                    include_pinned,
+                    true,
+                    colors,
+                )
                 .on_click(cx.listener(|this, _, _, cx| {
                     if let Some(ActiveModal::ConfirmClearHistory { include_pinned, .. }) =
                         &mut this.modal
@@ -1794,130 +1603,85 @@ pub(super) fn render_confirm_clear_history_modal(
                         *include_pinned = !*include_pinned;
                     }
                     cx.notify();
-                }))
-                .child(
-                    div()
-                        .w(px(14.0))
-                        .h(px(14.0))
-                        .rounded(px(3.0))
-                        .border_1()
-                        .border_color(if include_pinned {
-                            colors.danger
-                        } else {
-                            colors.border
-                        })
-                        .bg(if include_pinned {
-                            rgb(0x3a1c20).into()
-                        } else {
-                            hsla(0.0, 0.0, 0.0, 0.0)
-                        })
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .when(include_pinned, |el| {
-                            el.child(
-                                Icon::new(gpui_kit::component::IconName::Check)
-                                    .size(px(10.0))
-                                    .text_color(colors.danger),
-                            )
-                        }),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(colors.text_primary)
-                        .child("Also delete pinned runs"),
-                ),
-        )
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_end()
-                .gap(px(6.0))
-                .child(
-                    Button::new("clear-hist-cancel")
-                        .ghost()
-                        .small()
-                        .label("Cancel")
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.close_modal(window, cx);
-                        })),
-                )
-                .child(
-                    Button::new("clear-hist-confirm")
-                        .danger()
-                        .small()
-                        .label("Clear history")
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            if let Some(ActiveModal::ConfirmClearHistory {
-                                scope,
-                                include_pinned,
-                            }) = this.modal.take()
-                            {
-                                this.execute_clear_history(scope, include_pinned, window, cx);
-                            }
-                        })),
-                ),
-        )
+                })),
+            ),
+        div()
+            .flex()
+            .items_center()
+            .gap(px(Metrics::SPACE_2))
+            .child(
+                Button::new("clear-hist-cancel")
+                    .secondary()
+                    .h(px(Metrics::PRIMARY_BTN_H))
+                    .label("Cancel")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.close_modal(window, cx);
+                    })),
+            )
+            .child(
+                Button::new("clear-hist-confirm")
+                    .danger()
+                    .h(px(Metrics::PRIMARY_BTN_H))
+                    .label("Clear history")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if let Some(ActiveModal::ConfirmClearHistory {
+                            scope,
+                            include_pinned,
+                        }) = this.modal.take()
+                        {
+                            this.execute_clear_history(scope, include_pinned, window, cx);
+                        }
+                    })),
+            ),
+    )
 }
 
 /// Рендерит окно предложения создать новый запрос из несовместимого исторического снимка.
 pub(super) fn render_confirm_restore_new_request_modal(
     colors: &SurfaceColors,
+    focus_handle: &FocusHandle,
     detail: HistoryRunDetail,
     reason: String,
     cx: &mut Context<CurlForgeApp>,
-) -> gpui_kit::Div {
-    div()
-        .w(px(420.0))
-        .p(px(16.0))
-        .rounded(px(10.0))
-        .bg(colors.elevated_bg)
-        .border_1()
-        .border_color(colors.border)
-        .shadow_lg()
-        .flex()
-        .flex_col()
-        .gap(px(12.0))
-        .child(
-            div()
-                .text_sm()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(colors.text_primary)
-                .child("Snapshot is incompatible with current request"),
-        )
-        .child(
-            div()
-                .text_xs()
-                .text_color(colors.text_secondary)
-                .child(format!(
-                    "{reason} You can restore it into a new request instead. Secret values will stay empty and it will not run automatically."
-                )),
-        )
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_end()
-                .gap(px(6.0))
-                .child(
-                    Button::new("restore-new-cancel")
-                        .ghost()
-                        .small()
-                        .label("Cancel")
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.close_modal(window, cx);
-                        })),
-                )
-                .child(
-                    Button::new("restore-new-confirm")
-                        .primary()
-                        .small()
-                        .label("Restore as new request")
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.execute_restore_as_new_request(detail.clone(), window, cx);
-                        })),
-                ),
-        )
+) -> gpui_kit::AnyElement {
+    modal_shell(
+        "confirm-restore-new-dialog",
+        focus_handle,
+        460.0,
+        "Snapshot is incompatible with current request",
+        Some(LucideIcon::Info),
+        colors.accent_text,
+        colors,
+        cx.listener(|this, _, window, cx| {
+            this.close_modal(window, cx);
+        }),
+        div()
+            .text_size(px(Metrics::FONT_SECONDARY))
+            .text_color(colors.text_secondary)
+            .child(format!(
+                "{reason} You can restore it into a new request instead. Secret values will stay empty and it will not run automatically."
+            )),
+        div()
+            .flex()
+            .items_center()
+            .gap(px(Metrics::SPACE_2))
+            .child(
+                Button::new("restore-new-cancel")
+                    .ghost()
+                    .h(px(Metrics::PRIMARY_BTN_H))
+                    .label("Cancel")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.close_modal(window, cx);
+                    })),
+            )
+            .child(
+                Button::new("restore-new-confirm")
+                    .primary()
+                    .h(px(Metrics::PRIMARY_BTN_H))
+                    .label("Restore as new request")
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.execute_restore_as_new_request(detail.clone(), window, cx);
+                    })),
+            ),
+    )
 }

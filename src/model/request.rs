@@ -403,6 +403,52 @@ impl RequestTemplate {
         }
     }
 
+    /// Создаёт независимый запрос из результата преобразования внешнего адаптера.
+    /// Не хранит никакой связи с самим адаптером: после создания это обычный запрос CurlForge.
+    pub fn from_adapter_conversion(
+        collection_id: Option<CollectionId>,
+        name: String,
+        conversion: &super::adapter_protocol::AdapterConversion,
+    ) -> Self {
+        let mut definitions = Vec::with_capacity(conversion.variables.len());
+        let mut default_profile = Profile::new(ProfileId::new(), DEFAULT_PROFILE_NAME);
+        for spec in &conversion.variables {
+            let var_id = VariableId::new();
+            definitions.push(VariableDefinition::with_id(
+                var_id.clone(),
+                spec.name.clone(),
+                spec.var_type,
+            ));
+            if let Some(val) = &spec.value
+                && !val.as_str().is_empty()
+            {
+                default_profile.set_value(
+                    var_id,
+                    val.as_str().to_string(),
+                    spec.var_type == VariableType::Secret,
+                );
+            } else {
+                // Обязательно создаём запись пустого значения в профиле `Default`,
+                // чтобы незаполненные переменные сразу отображались в панели Variables.
+                default_profile
+                    .values
+                    .insert(var_id, VariableValue::default());
+            }
+        }
+        let active_profile_id = default_profile.id.clone();
+        Self {
+            id: RequestId::new(),
+            collection_id,
+            name,
+            template: conversion.curl.clone(),
+            definitions,
+            profiles: vec![default_profile],
+            active_profile_id,
+            undo_renames: Vec::new(),
+            redo_renames: Vec::new(),
+        }
+    }
+
     /// Восстанавливает запрос из постоянного хранилища SQLite.
     pub fn from_persisted(
         id: RequestId,
@@ -415,6 +461,12 @@ impl RequestTemplate {
     ) -> Self {
         if profiles.is_empty() {
             profiles.push(Profile::new(ProfileId::new(), DEFAULT_PROFILE_NAME));
+        }
+        // Гарантируем, что у каждого определения переменной есть запись в каждом профиле.
+        for profile in &mut profiles {
+            for def in &definitions {
+                profile.values.entry(def.id.clone()).or_default();
+            }
         }
         let chosen = active_profile_id
             .filter(|pid| profiles.iter().any(|p| &p.id == pid))
@@ -679,12 +731,14 @@ impl RequestTemplate {
     /// Возвращает список переменных, используемых в `template`, в порядке первого появления
     /// вместе со значениями активного профиля.
     pub fn active_variables(&self) -> Vec<(&VariableDefinition, &VariableValue)> {
+        static EMPTY_VALUE: std::sync::LazyLock<VariableValue> =
+            std::sync::LazyLock::new(VariableValue::default);
         let active = self.active_profile();
         referenced_variable_names(&self.template)
             .into_iter()
             .filter_map(|name| {
                 let def = self.definitions.iter().find(|d| d.name == name)?;
-                let val = active.values.get(&def.id)?;
+                let val = active.values.get(&def.id).unwrap_or(&EMPTY_VALUE);
                 Some((def, val))
             })
             .collect()
@@ -693,6 +747,8 @@ impl RequestTemplate {
     /// Возвращает переменные, сохранённые в памяти, но временно отсутствующие в тексте
     /// (например, после Undo или ручного удаления плейсхолдера).
     pub fn unused_variables(&self) -> Vec<(&VariableDefinition, &VariableValue)> {
+        static EMPTY_VALUE: std::sync::LazyLock<VariableValue> =
+            std::sync::LazyLock::new(VariableValue::default);
         let used: HashSet<String> = referenced_variable_names(&self.template)
             .into_iter()
             .collect();
@@ -700,9 +756,9 @@ impl RequestTemplate {
         self.definitions
             .iter()
             .filter(|def| !used.contains(&def.name))
-            .filter_map(|def| {
-                let val = active.values.get(&def.id)?;
-                Some((def, val))
+            .map(|def| {
+                let val = active.values.get(&def.id).unwrap_or(&EMPTY_VALUE);
+                (def, val)
             })
             .collect()
     }
@@ -1013,6 +1069,40 @@ impl RequestTemplate {
             self.redo_renames.clear();
         }
         Ok(edits)
+    }
+
+    /// Изменяет тип существующей переменной (например, вручную переводит `Text` в `Secret`).
+    /// При переводе в `Secret` все непустые значения во всех профилях сохраняются и помечаются
+    /// как `dirty_secrets`, чтобы `StorageWorker` перенёс их в Secret Service и очистил `plain_value`.
+    pub fn set_variable_type(
+        &mut self,
+        name: &str,
+        new_type: VariableType,
+    ) -> Result<(), ModelError> {
+        let Some(def) = self.definitions.iter_mut().find(|d| d.name == name) else {
+            return Err(ModelError::VariableNotFound(name.to_string()));
+        };
+        let old_type = def.var_type;
+        if old_type == new_type {
+            return Ok(());
+        }
+        let var_id = def.id.clone();
+        def.var_type = new_type;
+
+        if old_type != VariableType::Secret && new_type == VariableType::Secret {
+            for profile in &mut self.profiles {
+                let next_rev = profile.value_rev(&var_id).saturating_add(1);
+                profile.value_revs.insert(var_id.clone(), next_rev);
+                let has_value = profile
+                    .values
+                    .get(&var_id)
+                    .is_some_and(|v| !v.as_str().is_empty());
+                if has_value {
+                    profile.dirty_secrets.insert(var_id.clone(), next_rev);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Изменяет значение переменной в АКТИВНОМ профиле, не затрагивая шаблон и другие профили.

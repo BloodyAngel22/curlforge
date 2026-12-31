@@ -191,13 +191,13 @@ const MIGRATIONS: &[(i32, &str, &str)] = &[(
     ",
 )];
 
-/// Вычисляет стандартный путь к файлу базы данных по XDG Base Directory Specification.
-pub fn default_db_path() -> Result<PathBuf, StorageError> {
+/// Вычисляет стандартный каталог данных CurlForge по XDG Base Directory Specification.
+pub fn default_data_dir() -> Result<PathBuf, StorageError> {
     if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
         let path = PathBuf::from(xdg);
         // По спецификации XDG относительный путь игнорируется.
         if !path.as_os_str().is_empty() && path.is_absolute() {
-            return Ok(path.join("curlforge").join("curlforge.sqlite3"));
+            return Ok(path.join("curlforge"));
         }
     }
     let home = std::env::var_os("HOME")
@@ -206,8 +206,12 @@ pub fn default_db_path() -> Result<PathBuf, StorageError> {
     Ok(PathBuf::from(home)
         .join(".local")
         .join("share")
-        .join("curlforge")
-        .join("curlforge.sqlite3"))
+        .join("curlforge"))
+}
+
+/// Вычисляет стандартный путь к файлу базы данных по XDG Base Directory Specification.
+pub fn default_db_path() -> Result<PathBuf, StorageError> {
+    Ok(default_data_dir()?.join("curlforge.sqlite3"))
 }
 
 /// Лёгкий снимок данных запроса для асинхронного сохранения в фоновом потоке.
@@ -805,6 +809,163 @@ impl SqliteStorage {
         )?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// Атомарно создаёт новый запрос вместе с определениями переменных, профилем `Default`,
+    /// значениями и записями `Secret` в защищённом хранилище (используется при импорте из адаптера).
+    ///
+    /// Гарантии:
+    /// - значения `Secret` НИКОГДА не пишутся в SQLite в открытом виде (`plain_value = NULL`);
+    /// - при ошибке транзакции SQLite созданные записи keyring удаляются компенсирующим `delete_secret`,
+    ///   а частично созданный запрос в базе данных не остаётся;
+    /// - при недоступном Secret Service запрос сохраняется, а секреты остаются только в памяти
+    ///   с явным предупреждением `SecretWarning { unavailable: true }`.
+    pub fn import_request(
+        &mut self,
+        req: &RequestTemplate,
+    ) -> Result<SecretSyncOutcome, StorageError> {
+        let now = unix_timestamp();
+        let mut outcome = SecretSyncOutcome::default();
+
+        let secret_ids: HashSet<&VariableId> = req
+            .definitions()
+            .iter()
+            .filter(|d| d.var_type == VariableType::Secret)
+            .map(|d| &d.id)
+            .collect();
+
+        let mut newly_created_refs: Vec<String> = Vec::new();
+        let mut effective_refs: HashMap<(ProfileId, VariableId), Option<String>> = HashMap::new();
+
+        for profile in req.profiles() {
+            for &vid in &secret_ids {
+                let raw = profile.value_str(vid);
+                if raw.is_empty() {
+                    effective_refs.insert((profile.id.clone(), vid.clone()), None);
+                    continue;
+                }
+                let dirty_rev = profile
+                    .dirty_secret_rev(vid)
+                    .unwrap_or_else(|| profile.value_rev(vid));
+                let new_ref = new_secret_ref();
+                match self.secrets.set_secret(&new_ref, raw) {
+                    Ok(()) => {
+                        newly_created_refs.push(new_ref.clone());
+                        outcome.updated_refs.push((
+                            profile.id.clone(),
+                            vid.clone(),
+                            dirty_rev,
+                            new_ref.clone(),
+                        ));
+                        effective_refs.insert((profile.id.clone(), vid.clone()), Some(new_ref));
+                    }
+                    Err(err) => {
+                        effective_refs.insert((profile.id.clone(), vid.clone()), None);
+                        outcome
+                            .failed_secrets
+                            .push((profile.id.clone(), vid.clone(), dirty_rev));
+                        outcome.warnings.push(SecretWarning {
+                            message: format!(
+                                "{err}. Secret values are kept in memory only and will not persist after restart."
+                            ),
+                            unavailable: matches!(err, SecretError::Unavailable(_)),
+                        });
+                    }
+                }
+            }
+        }
+
+        let tx_result: Result<(), StorageError> = (|| {
+            #[cfg(test)]
+            if self.fail_next_save_tx {
+                self.fail_next_save_tx = false;
+                return Err(StorageError::Io(
+                    "Simulated SQLite transaction failure".into(),
+                ));
+            }
+
+            let next_order: i64 = self.conn.query_row(
+                "SELECT COALESCE(MAX(sort_order), -1) + 1 FROM requests WHERE collection_id IS ?1",
+                params![req.collection_id.as_ref().map(CollectionId::as_str)],
+                |r| r.get(0),
+            )?;
+
+            let tx = self.conn.transaction()?;
+            tx.execute(
+                "INSERT INTO requests (id, collection_id, name, template, active_profile_id, sort_order, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, NULL, ?5, ?6, ?7)",
+                params![
+                    req.id.as_str(),
+                    req.collection_id.as_ref().map(CollectionId::as_str),
+                    req.name,
+                    req.template,
+                    next_order,
+                    now,
+                    now,
+                ],
+            )?;
+            for (idx, def) in req.definitions().iter().enumerate() {
+                tx.execute(
+                    "INSERT INTO variable_definitions (id, request_id, name, var_type, sort_order)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![
+                        def.id.as_str(),
+                        req.id.as_str(),
+                        def.name,
+                        def.var_type.as_db_str(),
+                        idx as i64,
+                    ],
+                )?;
+            }
+            for (idx, profile) in req.profiles().iter().enumerate() {
+                tx.execute(
+                    "INSERT INTO profiles (id, request_id, name, sort_order, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![
+                        profile.id.as_str(),
+                        req.id.as_str(),
+                        profile.name,
+                        idx as i64,
+                        now,
+                        now,
+                    ],
+                )?;
+                for def in req.definitions() {
+                    if def.var_type == VariableType::Secret {
+                        let sref = effective_refs
+                            .get(&(profile.id.clone(), def.id.clone()))
+                            .and_then(|o| o.clone());
+                        tx.execute(
+                            "INSERT INTO profile_values (profile_id, variable_id, plain_value, secret_ref)
+                             VALUES (?1, ?2, NULL, ?3)",
+                            params![profile.id.as_str(), def.id.as_str(), sref],
+                        )?;
+                    } else {
+                        let plain = profile.value_str(&def.id);
+                        tx.execute(
+                            "INSERT INTO profile_values (profile_id, variable_id, plain_value, secret_ref)
+                             VALUES (?1, ?2, ?3, NULL)",
+                            params![profile.id.as_str(), def.id.as_str(), plain],
+                        )?;
+                    }
+                }
+            }
+            tx.execute(
+                "UPDATE requests SET active_profile_id = ?1 WHERE id = ?2",
+                params![req.active_profile_id().as_str(), req.id.as_str()],
+            )?;
+            tx.commit()?;
+            Ok(())
+        })();
+
+        if let Err(err) = tx_result {
+            for new_ref in &newly_created_refs {
+                let _ = self.secrets.delete_secret(new_ref);
+            }
+            return Err(err);
+        }
+
+        Ok(outcome)
     }
 
     /// Полностью и атомарно сохраняет запрос: шаблон, определения переменных, профили и значения.

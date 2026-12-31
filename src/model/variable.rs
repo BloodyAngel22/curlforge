@@ -208,6 +208,127 @@ pub fn validate_variable_name(name: &str) -> Result<(), NameValidationError> {
     Ok(())
 }
 
+/// Проверяет, указывает ли имя переменной на конфиденциальные данные по границам слов.
+///
+/// Учитывает `camelCase`, `PascalCase`, `snake_case`, `kebab-case` и `UPPER_SNAKE_CASE`.
+/// Не использует поиск произвольной подстроки, чтобы исключить ложные срабатывания
+/// вроде `monkey`, `keyboard`, `capital`, `authenticationEnabled`, `apiVersion`, `apiUrl`, `tokenCount`.
+pub fn is_sensitive_variable_name(name: &str) -> bool {
+    let tokens = split_identifier_tokens(name);
+    if tokens.is_empty() {
+        return false;
+    }
+
+    // Несекретные суффиксы метаданных/флагов/адресов/счётчиков.
+    const NON_SECRET_SUFFIXES: &[&str] = &[
+        "count", "enabled", "disabled", "flag", "url", "uri", "endpoint", "host", "version", "ver",
+        "type", "mode", "name", "label", "format", "len", "length", "size", "timeout", "ttl",
+        "expiry", "expires", "status",
+    ];
+    if let Some(last) = tokens.last()
+        && NON_SECRET_SUFFIXES.contains(&last.as_str())
+    {
+        return false;
+    }
+
+    // Одиночные токены, явно означающие секреты или учётные данные пользователя.
+    const SENSITIVE_TOKENS: &[&str] = &[
+        "key",
+        "token",
+        "email",
+        "password",
+        "passwd",
+        "pwd",
+        "secret",
+        "authorization",
+        "auth",
+        "login",
+        "username",
+        "cookie",
+        "credential",
+        "credentials",
+    ];
+    if tokens
+        .iter()
+        .any(|t| SENSITIVE_TOKENS.contains(&t.as_str()))
+    {
+        return true;
+    }
+
+    // Составные пары (например, `apiKey`, `accessToken`, `refreshToken`, `clientSecret`, `sessionId`).
+    for pair in tokens.windows(2) {
+        if matches!(
+            (pair[0].as_str(), pair[1].as_str()),
+            ("api", "key")
+                | ("access", "token")
+                | ("refresh", "token")
+                | ("client", "secret")
+                | ("session", "id")
+        ) {
+            return true;
+        }
+    }
+
+    // Отдельное имя `api` считаем чувствительным, но не `providerApiUrl` / `apiVersion`.
+    tokens.len() == 1 && tokens[0] == "api"
+}
+
+/// Подбирает начальный тип переменной на основе имени и (необязательного) примера значения.
+pub fn suggest_variable_type(name: &str, sample_value: Option<&str>) -> VariableType {
+    if is_sensitive_variable_name(name) {
+        return VariableType::Secret;
+    }
+    if let Some(raw) = sample_value
+        && !raw.is_empty()
+    {
+        if VariableType::Date.validate_value(raw).is_ok() && raw.len() == 10 && raw.contains('-') {
+            return VariableType::Date;
+        }
+        if VariableType::Number.validate_value(raw).is_ok()
+            && raw
+                .chars()
+                .all(|c| c.is_ascii_digit() || c == '.' || c == '-')
+        {
+            return VariableType::Number;
+        }
+    }
+    VariableType::Text
+}
+
+/// Разбивает идентификатор на слова в нижнем регистре по разделителям и границам регистра.
+fn split_identifier_tokens(name: &str) -> Vec<String> {
+    let chars: Vec<char> = name.chars().collect();
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+
+    let flush = |cur: &mut String, tokens: &mut Vec<String>| {
+        if !cur.is_empty() {
+            tokens.push(std::mem::take(cur));
+        }
+    };
+
+    for (i, &ch) in chars.iter().enumerate() {
+        if !ch.is_ascii_alphanumeric() {
+            flush(&mut cur, &mut tokens);
+            continue;
+        }
+        if i > 0 && !cur.is_empty() {
+            let prev = chars[i - 1];
+            let next_is_lower = chars.get(i + 1).is_some_and(char::is_ascii_lowercase);
+            let camel_boundary = prev.is_ascii_lowercase() && ch.is_ascii_uppercase();
+            let acronym_boundary =
+                prev.is_ascii_uppercase() && ch.is_ascii_uppercase() && next_is_lower;
+            let digit_boundary = prev.is_ascii_digit() != ch.is_ascii_digit();
+            if camel_boundary || acronym_boundary || digit_boundary {
+                flush(&mut cur, &mut tokens);
+            }
+        }
+        cur.push(ch.to_ascii_lowercase());
+    }
+    flush(&mut cur, &mut tokens);
+    tokens
+}
+
 /// Проверяет, является ли строка конечным десятичным числом без пробелов и лишних символов.
 fn is_valid_number(raw: &str) -> bool {
     raw.parse::<f64>().is_ok_and(|n| n.is_finite())
@@ -314,5 +435,70 @@ mod tests {
 
         let empty = VariableValue::new("");
         assert_eq!(format!("{empty:?}"), "VariableValue(<empty>)");
+    }
+
+    #[test]
+    fn classifies_sensitive_variable_names_without_false_positives() {
+        for secret_name in [
+            "api",
+            "apiKey",
+            "api_key",
+            "API_KEY",
+            "api-key",
+            "key",
+            "token",
+            "accessToken",
+            "refreshToken",
+            "provider_access_token",
+            "email",
+            "traforamaEmail",
+            "traforamaToken",
+            "richadsApiKey",
+            "galaksionPassword",
+            "password",
+            "passwd",
+            "pwd",
+            "secret",
+            "clientSecret",
+            "CLIENT_SECRET",
+            "authorization",
+            "auth",
+            "login",
+            "username",
+            "cookie",
+            "sessionId",
+            "session_id",
+            "credential",
+            "credentials",
+            "HTTPAuth2",
+        ] {
+            assert!(
+                is_sensitive_variable_name(secret_name),
+                "expected sensitive: {secret_name}"
+            );
+        }
+
+        for non_secret_name in [
+            "monkey",
+            "capital",
+            "keyboard",
+            "authenticationEnabled",
+            "apiVersion",
+            "apiUrl",
+            "api_endpoint",
+            "tokenCount",
+            "feedId",
+            "dateFrom",
+            "dateTo",
+            "groupBy",
+            "limit",
+            "keyword",
+            "keyName",
+        ] {
+            assert!(
+                !is_sensitive_variable_name(non_secret_name),
+                "expected non-sensitive: {non_secret_name}"
+            );
+        }
     }
 }
