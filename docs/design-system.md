@@ -51,17 +51,27 @@ Built directly on `gpui-component` primitives (not a separate UI framework):
 
 1. **Escape closes only the topmost layer:**
    1. Open `PopupMenu` / `DropdownMenu` (handled by `gpui-component`).
-   2. Quick Search (`Ctrl+P`) or Command Palette (`Ctrl+Shift+P`).
-   3. Active modal / Settings (`Ctrl+,`).
-   4. Active editor search bar (`Ctrl+F`).
-   5. History detail / comparison view (returns to list preserving filters).
+   2. Active Request Tree Drag & Drop (also captured in root `capture_key_down` so focus inside an input cannot swallow it).
+   3. Quick Search (`Ctrl+P`) or Command Palette (`Ctrl+Shift+P`).
+   4. Active modal / Settings (`Ctrl+,`).
+   5. Active editor search bar (`Ctrl+F`).
+   6. History detail / comparison view (returns to list preserving filters).
 2. **Escape never** closes the main window, confirms a destructive action, or cancels an in-flight HTTP request.
 3. **Destructive safety:** `ConfirmDeleteRequest`, `ConfirmDeleteCollection`, `ConfirmClearHistory`, and `ConfirmRemoveAdapter` never confirm on `Enter`. Only explicit button click confirms deletion.
 4. **Blocking context:** `Ctrl+Enter` (`SendRequestAction`) is ignored when a modal or navigation overlay is open.
 5. **Focus return:** Opening a modal/overlay captures `window.focused(cx)` and restores it on close. Every modal uses `FocusTrapElement::focus_trap`.
 6. **Single command registry:** `src/ui/commands.rs` defines `COMMANDS` (powering `Ctrl+Shift+P`), `SHORTCUTS` (powering Settings → Keyboard shortcuts), and `command_availability`.
 
+## Request Tree Drag & Drop (Stage 6.1)
+
+- Built on native GPUI `on_drag`, `on_drag_move`, `can_drop`, `drag_over`, and `on_drop` (no custom global mouse loop).
+- `TreeDragPreview`, valid drop highlights (`accent` / `accent_soft`), blocked cyclic targets (`danger_border` / `danger_bg` + `Ban` icon + `"Blocked"` badge), and the active-drag Root drop zone (`"Drop here to move to Root"`) all use semantic `SurfaceColors` and `DensityMetrics` tokens across all 13 themes and 3 densities.
+- Hovering a collapsed valid collection for `600 ms` expands it automatically; dragging within `36 px` of the top/bottom viewport edge auto-scrolls smoothly. Both timers run strictly while dragging and stop immediately on drop, cancel, or `Escape`.
+- Drops reuse existing `move_request` / `move_collection` logic and SQLite foreign-key / cycle validation, keeping the context-menu `Move to…` action unchanged.
+
 ## Known GPUI Kit 1.2.0 Constraints
 
+- `gpui-fast 0.1.25` uses a fixed `DRAG_THRESHOLD = 2.0 px` for `on_drag`; slightly jittery clicks beyond `2 px` can initiate a drag (same-parent drops are treated as clean no-ops).
+- In `gpui-fast 0.1.25`, returning `false` from `can_drop` on `MouseUp` still consumes `cx.active_drag` without stopping propagation. Tree drop targets therefore return `true` from `can_drop` and enforce validation inside `drag_over` and `handle_tree_drop` so invalid cyclic drops never fall through to the Root drop zone.
 - `HighlightThemeStyle.status` fields are private, so CurlForge updates `editor_*` fields on `HighlightTheme` and semantic colors on `Theme::colors` directly.
 - `gpui-kit-assets::Assets` omits several Lucide icons (`Download`, `Puzzle`, `Monitor`, etc.); any new icon used in `src/ui/` must be added to `ExtraIcons` in `src/main.rs` and covered by `asset_tests`.

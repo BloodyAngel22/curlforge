@@ -1459,15 +1459,22 @@ impl WorkspaceStore {
         }
     }
 
-    /// Проверяет, допустимо ли перемещение коллекции `id` внутрь `new_parent_id` без создания цикла.
+    /// Проверяет, допустимо ли перемещение коллекции `id` внутрь `new_parent_id` без создания цикла
+    /// и без ссылки на несуществующую коллекцию.
     pub fn can_move_collection(
         &self,
         id: &CollectionId,
         new_parent_id: Option<&CollectionId>,
     ) -> bool {
+        if self.collection(id).is_none() {
+            return false;
+        }
         let Some(mut cursor) = new_parent_id else {
             return true;
         };
+        if self.collection(cursor).is_none() {
+            return false;
+        }
         let mut visited = HashSet::new();
         loop {
             if cursor == id {
@@ -1477,12 +1484,29 @@ impl WorkspaceStore {
                 return false;
             }
             let Some(col) = self.collection(cursor) else {
-                return true;
+                return false;
             };
             let Some(parent) = col.parent_id.as_ref() else {
                 return true;
             };
             cursor = parent;
+        }
+    }
+
+    /// Проверяет, существует ли запрос `id` и целевая коллекция (если указана).
+    pub fn can_move_request(
+        &self,
+        id: &RequestId,
+        target_collection_id: Option<&CollectionId>,
+    ) -> bool {
+        let request_exists = self.requests_meta.iter().any(|r| &r.id == id)
+            || self.active_request.as_ref().is_some_and(|r| &r.id == id);
+        if !request_exists {
+            return false;
+        }
+        match target_collection_id {
+            None => true,
+            Some(cid) => self.collection(cid).is_some(),
         }
     }
 
@@ -2073,6 +2097,8 @@ curl -G 'https://api.example.com/stats' \\
         assert!(!store.can_move_collection(&c1, Some(&c1)));
         assert!(!store.can_move_collection(&c1, Some(&c2)));
         assert!(!store.can_move_collection(&c1, Some(&c3)));
+        assert!(!store.can_move_collection(&c3, Some(&CollectionId("missing".into()))));
+        assert!(!store.can_move_collection(&CollectionId("missing".into()), None));
         assert!(store.can_move_collection(&c3, Some(&c1)));
         assert!(store.can_move_collection(&c3, None));
     }

@@ -257,6 +257,7 @@ pub struct CurlForgeApp {
     _search_subscription: Subscription,
     search_query: String,
     tree_scroll_handle: UniformListScrollHandle,
+    pub(super) tree_drag: super::sidebar::TreeDragUiState,
 
     pub(super) view_mode: WorkspaceViewMode,
     main_split_state: Entity<ResizableState>,
@@ -632,6 +633,7 @@ impl CurlForgeApp {
             _search_subscription: search_subscription,
             search_query: String::new(),
             tree_scroll_handle: UniformListScrollHandle::new(),
+            tree_drag: super::sidebar::TreeDragUiState::default(),
             view_mode: WorkspaceViewMode::Template,
             main_split_state,
             v_split_state,
@@ -1534,12 +1536,40 @@ impl CurlForgeApp {
         target_col: Option<CollectionId>,
         cx: &mut Context<Self>,
     ) {
+        if !self.store.can_move_request(&id, target_col.as_ref()) {
+            self.set_status("Cannot move request: target collection does not exist.", cx);
+            cx.notify();
+            return;
+        }
+        let current_col = self
+            .store
+            .requests_meta()
+            .iter()
+            .find(|r| r.id == id)
+            .and_then(|r| r.collection_id.clone())
+            .or_else(|| {
+                self.store
+                    .active_request()
+                    .filter(|r| r.id == id)
+                    .and_then(|r| r.collection_id.clone())
+            });
+        if current_col == target_col {
+            return;
+        }
         if let Some(worker) = &self.storage {
             let rx = worker.move_request(id.clone(), target_col.clone());
-            if let Ok(Err(err)) = rx.recv_timeout(Duration::from_secs(3)) {
-                self.set_status(format!("Failed to move request: {err}"), cx);
-                cx.notify();
-                return;
+            match rx.recv_timeout(Duration::from_secs(3)) {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    self.set_status(format!("Failed to move request: {err}"), cx);
+                    cx.notify();
+                    return;
+                }
+                Err(_) => {
+                    self.set_status("Failed to move request: storage timed out.", cx);
+                    cx.notify();
+                    return;
+                }
             }
         }
         if let Some(meta) = self
@@ -1677,7 +1707,7 @@ impl CurlForgeApp {
         }
     }
 
-    /// Перемещает коллекцию с проверкой запрета циклической вложенности.
+    /// Перемещает коллекцию с проверкой запрета циклической вложенности и существования цели.
     pub(super) fn move_collection(
         &mut self,
         id: CollectionId,
@@ -1685,16 +1715,31 @@ impl CurlForgeApp {
         cx: &mut Context<Self>,
     ) {
         if !self.store.can_move_collection(&id, new_parent.as_ref()) {
-            self.set_status("Cannot move a collection into itself or its subfolder.", cx);
+            self.set_status(
+                "Cannot move a collection into itself, its subfolder, or a missing collection.",
+                cx,
+            );
             cx.notify();
+            return;
+        }
+        let current_parent = self.store.collection(&id).and_then(|c| c.parent_id.clone());
+        if current_parent == new_parent {
             return;
         }
         if let Some(worker) = &self.storage {
             let rx = worker.move_collection(id.clone(), new_parent.clone());
-            if let Ok(Err(err)) = rx.recv_timeout(Duration::from_secs(3)) {
-                self.set_status(format!("Failed to move collection: {err}"), cx);
-                cx.notify();
-                return;
+            match rx.recv_timeout(Duration::from_secs(3)) {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    self.set_status(format!("Failed to move collection: {err}"), cx);
+                    cx.notify();
+                    return;
+                }
+                Err(_) => {
+                    self.set_status("Failed to move collection: storage timed out.", cx);
+                    cx.notify();
+                    return;
+                }
             }
         }
         if let Some(col) = self.store.collections_mut().iter_mut().find(|c| c.id == id) {
@@ -1702,6 +1747,273 @@ impl CurlForgeApp {
         }
         self.set_status("Collection moved.", cx);
         cx.notify();
+    }
+
+    // -------------------------------------------------------------------------
+    // Drag & Drop в дереве запросов
+    // -------------------------------------------------------------------------
+
+    /// Регистрирует начало перетаскивания элемента дерева.
+    pub(super) fn begin_tree_drag(
+        &mut self,
+        item: super::sidebar::TreeDragItem,
+        cx: &mut Context<Self>,
+    ) {
+        self.tree_drag.clear();
+        self.tree_drag.active_item = Some(item);
+        cx.notify();
+    }
+
+    /// Отменяет активное перетаскивание в дереве запросов (например, по `Escape`).
+    pub(super) fn cancel_tree_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let was_active = self.tree_drag.is_active();
+        let stopped_gpui = cx.stop_active_drag(window);
+        self.tree_drag.clear();
+        if was_active || stopped_gpui {
+            cx.notify();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Принудительно раскрывает свёрнутую коллекцию (используется таймером наведения при drag).
+    pub(super) fn expand_collection_for_drag(&mut self, id: CollectionId, cx: &mut Context<Self>) {
+        if let Some(col) = self.store.collections_mut().iter_mut().find(|c| c.id == id)
+            && !col.is_expanded
+        {
+            col.is_expanded = true;
+            if let Some(worker) = &self.storage {
+                worker.set_collection_expanded(id, true);
+            }
+            cx.notify();
+        }
+    }
+
+    /// Обрабатывает завершение перетаскивания через существующие методы `move_request`/`move_collection`.
+    pub(super) fn handle_tree_drop(
+        &mut self,
+        item: &super::sidebar::TreeDragItem,
+        target: super::sidebar::TreeDropTarget,
+        cx: &mut Context<Self>,
+    ) {
+        self.tree_drag.clear();
+        match super::sidebar::validate_tree_drop(item, &target, self.store.collections()) {
+            super::sidebar::DropValidation::Valid => {
+                let target_col = match target {
+                    super::sidebar::TreeDropTarget::Root => None,
+                    super::sidebar::TreeDropTarget::Collection(cid) => Some(cid),
+                };
+                match item {
+                    super::sidebar::TreeDragItem::Request { id, .. } => {
+                        self.move_request(id.clone(), target_col, cx);
+                    }
+                    super::sidebar::TreeDragItem::Collection { id, .. } => {
+                        self.move_collection(id.clone(), target_col, cx);
+                    }
+                }
+            }
+            super::sidebar::DropValidation::SameParent => {
+                cx.notify();
+            }
+            super::sidebar::DropValidation::InvalidCycle => {
+                self.set_status("Cannot move a collection into itself or its subfolder.", cx);
+                cx.notify();
+            }
+            super::sidebar::DropValidation::MissingTarget => {
+                self.set_status("Target collection does not exist.", cx);
+                cx.notify();
+            }
+        }
+    }
+
+    /// Обновляет целевую строку, таймер авто-раскрытия (600 мс) и автопрокрутку у границ дерева.
+    pub(super) fn update_tree_drag_move(
+        &mut self,
+        pos: gpui_kit::Point<gpui_kit::Pixels>,
+        dragged: &super::sidebar::TreeDragItem,
+        rows: &[crate::model::TreeRow],
+        dm: DensityMetrics,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !cx.has_active_drag() {
+            if self.tree_drag.is_active() {
+                self.tree_drag.clear();
+                cx.notify();
+            }
+            return;
+        }
+        if self.tree_drag.active_item.as_ref() != Some(dragged) {
+            self.tree_drag.active_item = Some(dragged.clone());
+        }
+
+        let (list_bounds, offset, max_offset) = {
+            let state = self.tree_scroll_handle.0.borrow();
+            (
+                state.base_handle.bounds(),
+                state.base_handle.offset(),
+                state.base_handle.max_offset(),
+            )
+        };
+
+        let in_list_x = pos.x >= list_bounds.left() && pos.x <= list_bounds.right();
+        let in_list_y = pos.y >= list_bounds.top() && pos.y <= list_bounds.bottom();
+
+        // Определяем цель под курсором и валидируем её.
+        let mut new_hover: Option<(
+            super::sidebar::TreeDropTarget,
+            super::sidebar::DropValidation,
+        )> = None;
+        let mut expand_candidate: Option<CollectionId> = None;
+
+        if in_list_x && in_list_y && dm.tree_row_h > 0.0 {
+            let y_in_content =
+                (f32::from(pos.y - list_bounds.top()) - f32::from(offset.y)).max(0.0);
+            let row_idx = (y_in_content / dm.tree_row_h).floor() as usize;
+            if let Some(row) = rows.get(row_idx) {
+                match row {
+                    crate::model::TreeRow::Collection {
+                        id, is_expanded, ..
+                    } => {
+                        let target = super::sidebar::TreeDropTarget::Collection(id.clone());
+                        let validation = super::sidebar::validate_tree_drop(
+                            dragged,
+                            &target,
+                            self.store.collections(),
+                        );
+                        new_hover = Some((target, validation));
+                        if !is_expanded && validation == super::sidebar::DropValidation::Valid {
+                            expand_candidate = Some(id.clone());
+                        }
+                    }
+                    crate::model::TreeRow::Request { collection_id, .. } => {
+                        let target = match collection_id {
+                            Some(cid) => super::sidebar::TreeDropTarget::Collection(cid.clone()),
+                            None => super::sidebar::TreeDropTarget::Root,
+                        };
+                        let validation = super::sidebar::validate_tree_drop(
+                            dragged,
+                            &target,
+                            self.store.collections(),
+                        );
+                        new_hover = Some((target, validation));
+                    }
+                }
+            } else {
+                let target = super::sidebar::TreeDropTarget::Root;
+                let validation =
+                    super::sidebar::validate_tree_drop(dragged, &target, self.store.collections());
+                new_hover = Some((target, validation));
+            }
+        }
+
+        let (next_target, next_validation) = match new_hover {
+            Some((t, v)) => (Some(t), Some(v)),
+            None => (None, None),
+        };
+        let hover_changed = self.tree_drag.hover_target != next_target
+            || self.tree_drag.hover_validation != next_validation;
+        self.tree_drag.hover_target = next_target;
+        self.tree_drag.hover_validation = next_validation;
+
+        // Авто-раскрытие свёрнутой коллекции через 600 мс (только во время активного drag).
+        if self.tree_drag.auto_expand_target != expand_candidate {
+            self.tree_drag.cancel_auto_expand();
+            if let Some(col_id) = expand_candidate {
+                self.tree_drag.auto_expand_target = Some(col_id.clone());
+                let expand_gen = self.tree_drag.auto_expand_gen;
+                self.tree_drag._auto_expand_task = Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(super::sidebar::AUTO_EXPAND_DELAY_MS))
+                        .await;
+                    let _ = this.update(cx, |app, cx| {
+                        if !cx.has_active_drag()
+                            || app.tree_drag.auto_expand_gen != expand_gen
+                            || app.tree_drag.auto_expand_target.as_ref() != Some(&col_id)
+                        {
+                            return;
+                        }
+                        app.tree_drag.cancel_auto_expand();
+                        app.expand_collection_for_drag(col_id, cx);
+                    });
+                }));
+            }
+        }
+
+        // Автопрокрутка у верхней/нижней границы списка (только во время активного drag).
+        let scroll_dir: i8 = if !in_list_x || !in_list_y || f32::from(max_offset.y) <= 0.0 {
+            0
+        } else {
+            let dist_top = f32::from(pos.y - list_bounds.top());
+            let dist_bottom = f32::from(list_bounds.bottom() - pos.y);
+            if dist_top <= super::sidebar::AUTO_SCROLL_EDGE_PX && f32::from(offset.y) < 0.0 {
+                -1
+            } else if dist_bottom <= super::sidebar::AUTO_SCROLL_EDGE_PX
+                && -f32::from(offset.y) < f32::from(max_offset.y)
+            {
+                1
+            } else {
+                0
+            }
+        };
+
+        if self.tree_drag.auto_scroll_dir != scroll_dir {
+            self.tree_drag.cancel_auto_scroll();
+            if scroll_dir != 0 {
+                self.tree_drag.auto_scroll_dir = scroll_dir;
+                let scroll_gen = self.tree_drag.auto_scroll_gen;
+                let scroll_handle = self.tree_scroll_handle.clone();
+                self.tree_drag._auto_scroll_task =
+                    Some(cx.spawn_in(window, async move |this, cx| {
+                        loop {
+                            cx.background_executor()
+                                .timer(Duration::from_millis(super::sidebar::AUTO_SCROLL_TICK_MS))
+                                .await;
+                            let keep_going = this
+                                .update(cx, |app, cx| {
+                                    if !cx.has_active_drag()
+                                        || app.tree_drag.auto_scroll_gen != scroll_gen
+                                    {
+                                        app.tree_drag.clear();
+                                        cx.notify();
+                                        return false;
+                                    }
+                                    let (cur, max_off) = {
+                                        let st = scroll_handle.0.borrow();
+                                        (st.base_handle.offset(), st.base_handle.max_offset())
+                                    };
+                                    let max_y = f32::from(max_off.y).max(0.0);
+                                    let delta = if scroll_dir < 0 {
+                                        super::sidebar::AUTO_SCROLL_STEP_PX
+                                    } else {
+                                        -super::sidebar::AUTO_SCROLL_STEP_PX
+                                    };
+                                    let next_y = (f32::from(cur.y) + delta).clamp(-max_y, 0.0);
+                                    if (next_y - f32::from(cur.y)).abs() < 0.1 {
+                                        app.tree_drag.cancel_auto_scroll();
+                                        return false;
+                                    }
+                                    scroll_handle
+                                        .0
+                                        .borrow()
+                                        .base_handle
+                                        .set_offset(gpui_kit::point(cur.x, px(next_y)));
+                                    cx.notify();
+                                    true
+                                })
+                                .unwrap_or(false);
+                            if !keep_going {
+                                break;
+                            }
+                        }
+                    }));
+            }
+        }
+
+        if hover_changed {
+            cx.notify();
+        }
     }
 
     /// Запрашивает удаление коллекции: если она непустая, открывает окно подтверждения.
@@ -5081,6 +5393,7 @@ impl Render for CurlForgeApp {
                 active_request_id: self.store.active_request_id().cloned(),
                 search_input: &self.search_input,
                 scroll_handle: &self.tree_scroll_handle,
+                drag_snapshot: self.tree_drag.snapshot(),
                 request_count: self.store.requests_meta().len(),
                 adapter_count: self.installed_adapter_count,
                 storage_label,
@@ -5256,6 +5569,16 @@ impl Render for CurlForgeApp {
             .text_color(colors.text_primary)
             .flex()
             .flex_col()
+            .capture_key_down(
+                cx.listener(|this, event: &gpui_kit::KeyDownEvent, window, cx| {
+                    if event.keystroke.key.as_str() == "escape"
+                        && (cx.has_active_drag() || this.tree_drag.is_active())
+                        && this.cancel_tree_drag(window, cx)
+                    {
+                        cx.stop_propagation();
+                    }
+                }),
+            )
             .on_key_down(
                 cx.listener(|this, event: &gpui_kit::KeyDownEvent, window, cx| {
                     if event.keystroke.key.as_str() == "escape" && this.handle_escape(window, cx) {
@@ -7010,6 +7333,256 @@ curl -G 'https://api.example.com/stats' \\
             assert_eq!(ap_after, &AppearanceSettings::default());
             assert_eq!(this.store.requests_meta().len(), req_count);
         });
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[gpui_kit::test]
+    fn tree_drag_and_drop_moves_validates_cancels_and_persists(cx: &mut gpui_kit::TestAppContext) {
+        use super::super::sidebar::{TreeDragItem, TreeDropTarget};
+
+        cx.update(gpui_kit::init);
+        let tmp = std::env::temp_dir().join(format!("curlforge_tree_dnd_{}", uuid::Uuid::new_v4()));
+        let db_path = tmp.join("test.sqlite3");
+        let secrets = std::sync::Arc::new(crate::model::MockSecretBackend::available());
+        let mut storage = SqliteStorage::open_at(&db_path, secrets.clone()).unwrap();
+
+        let col_a = CollectionId("col-a".into());
+        let col_a_child = CollectionId("col-a-child".into());
+        let col_b = CollectionId("col-b".into());
+        storage
+            .create_collection(&CollectionMeta {
+                id: col_a.clone(),
+                parent_id: None,
+                name: "Orders".into(),
+                sort_order: 0,
+                is_expanded: true,
+            })
+            .unwrap();
+        storage
+            .create_collection(&CollectionMeta {
+                id: col_a_child.clone(),
+                parent_id: Some(col_a.clone()),
+                name: "Internal".into(),
+                sort_order: 0,
+                is_expanded: true,
+            })
+            .unwrap();
+        storage
+            .create_collection(&CollectionMeta {
+                id: col_b.clone(),
+                parent_id: None,
+                name: "Users".into(),
+                sort_order: 1,
+                is_expanded: false,
+            })
+            .unwrap();
+
+        let req_id = RequestId("req-dnd-1".into());
+        let mut req = RequestTemplate::new(
+            req_id.clone(),
+            "Get Profile",
+            "curl --url 'https://api.example.com/v1/profile'",
+        );
+        req.collection_id = None;
+        storage.create_request(&req).unwrap();
+
+        let (app1, cx1) =
+            cx.add_window_view(|w, c| CurlForgeApp::new_for_test_storage(storage, w, c));
+        app1.update_in(cx1, |this, window, cx| {
+            let profile_before = this
+                .store
+                .active_request()
+                .unwrap()
+                .active_profile_id()
+                .clone();
+
+            // Simulate unsaved editor edits + stored response before dragging active request.
+            let unsaved_template = "curl --url 'https://api.example.com/v1/profile?v=2'";
+            this.template_editor.update(cx, |ed, cx| {
+                ed.replace_all(unsaved_template, window, cx);
+            });
+            this.store
+                .active_request_mut()
+                .unwrap()
+                .sync_template(unsaved_template.to_string());
+            let _ = this.record_active_dirty();
+            let resp = crate::model::HttpResponse {
+                status_code: 200,
+                status_text: Some("OK".into()),
+                elapsed: Duration::from_millis(25),
+                body: br#"{"ok":true}"#.to_vec(),
+                body_size: 11,
+                content_type: Some("application/json".into()),
+                final_url: "https://api.example.com/v1/profile".into(),
+                headers: vec![],
+                curl_exit_code: 0,
+                num_redirects: 0,
+                format: crate::model::BodyFormat::Json,
+                diagnostics: vec![],
+            };
+            this.finish_execution(req_id.clone(), Ok(resp), window, cx);
+
+            let req_drag = TreeDragItem::Request {
+                id: req_id.clone(),
+                name: "Get Profile".into(),
+                current_collection_id: None,
+            };
+
+            // 1. Cancel drag via Escape -> data unchanged and drag cleared.
+            this.begin_tree_drag(req_drag.clone(), cx);
+            assert!(this.tree_drag.is_active());
+            assert!(this.handle_escape(window, cx));
+            assert!(!this.tree_drag.is_active());
+            assert_eq!(
+                this.store.requests_meta()[0].collection_id,
+                None,
+                "cancelling drag must not move the request"
+            );
+
+            // 2. Move active request from root to collection A.
+            this.handle_tree_drop(&req_drag, TreeDropTarget::Collection(col_a.clone()), cx);
+            assert_eq!(
+                this.store.requests_meta()[0].collection_id.as_ref(),
+                Some(&col_a)
+            );
+            assert_eq!(
+                this.store.active_request().unwrap().collection_id.as_ref(),
+                Some(&col_a)
+            );
+            assert_eq!(
+                this.store.active_request().unwrap().active_profile_id(),
+                &profile_before
+            );
+            assert_eq!(this.template_editor.read(cx).value(), unsaved_template);
+            assert!(this.pending_saves.contains_key(&req_id));
+            assert!(
+                this.response_slots
+                    .get(&req_id)
+                    .and_then(|s| s.response.as_ref())
+                    .is_some()
+            );
+
+            // 3. Move request from collection A to collection B.
+            let req_drag_in_a = TreeDragItem::Request {
+                id: req_id.clone(),
+                name: "Get Profile".into(),
+                current_collection_id: Some(col_a.clone()),
+            };
+            this.handle_tree_drop(
+                &req_drag_in_a,
+                TreeDropTarget::Collection(col_b.clone()),
+                cx,
+            );
+            assert_eq!(
+                this.store.requests_meta()[0].collection_id.as_ref(),
+                Some(&col_b)
+            );
+
+            // 4. Reject move into nonexistent collection (UI stays consistent with DB).
+            let req_drag_in_b = TreeDragItem::Request {
+                id: req_id.clone(),
+                name: "Get Profile".into(),
+                current_collection_id: Some(col_b.clone()),
+            };
+            this.handle_tree_drop(
+                &req_drag_in_b,
+                TreeDropTarget::Collection(CollectionId("missing".into())),
+                cx,
+            );
+            assert_eq!(
+                this.store.requests_meta()[0].collection_id.as_ref(),
+                Some(&col_b)
+            );
+
+            // 5. Reject cyclic collection moves (self and descendant).
+            let col_a_drag = TreeDragItem::Collection {
+                id: col_a.clone(),
+                name: "Orders".into(),
+                current_parent_id: None,
+            };
+            this.handle_tree_drop(&col_a_drag, TreeDropTarget::Collection(col_a.clone()), cx);
+            assert_eq!(this.store.collection(&col_a).unwrap().parent_id, None);
+            this.handle_tree_drop(
+                &col_a_drag,
+                TreeDropTarget::Collection(col_a_child.clone()),
+                cx,
+            );
+            assert_eq!(this.store.collection(&col_a).unwrap().parent_id, None);
+
+            // 6. Move nested collection to collection B, then verify search still finds moved items.
+            let child_drag = TreeDragItem::Collection {
+                id: col_a_child.clone(),
+                name: "Internal".into(),
+                current_parent_id: Some(col_a.clone()),
+            };
+            this.handle_tree_drop(&child_drag, TreeDropTarget::Collection(col_b.clone()), cx);
+            assert_eq!(
+                this.store
+                    .collection(&col_a_child)
+                    .unwrap()
+                    .parent_id
+                    .as_ref(),
+                Some(&col_b)
+            );
+            let search_rows = this.store.visible_tree_rows("profile");
+            assert!(search_rows.iter().any(|r| matches!(
+                r,
+                crate::model::TreeRow::Request { id, collection_id, .. }
+                    if id == &req_id && collection_id.as_ref() == Some(&col_b)
+            )));
+
+            // 7. Existing Move to path (move_request / move_collection) moves items back to root.
+            this.move_request(req_id.clone(), None, cx);
+            assert_eq!(this.store.requests_meta()[0].collection_id, None);
+            this.move_collection(col_a_child.clone(), None, cx);
+            assert_eq!(this.store.collection(&col_a_child).unwrap().parent_id, None);
+
+            // Move request into col_b once more to verify SQLite persistence across restart.
+            this.move_request(req_id.clone(), Some(col_b.clone()), cx);
+            this.expand_collection_for_drag(col_b.clone(), cx);
+            assert!(this.store.collection(&col_b).unwrap().is_expanded);
+            this.best_effort_flush_on_quit(cx);
+        });
+        cx1.run_until_parked();
+        drop(app1);
+
+        // 8. Reopen SQLite after restart and confirm final structure persisted.
+        let s2 = SqliteStorage::open_at(&db_path, secrets).unwrap();
+        let meta = s2.load_workspace_metadata().unwrap();
+        assert_eq!(
+            meta.requests
+                .iter()
+                .find(|r| r.id == req_id)
+                .and_then(|r| r.collection_id.as_ref()),
+            Some(&col_b)
+        );
+        assert_eq!(
+            meta.collections
+                .iter()
+                .find(|c| c.id == col_a_child)
+                .and_then(|c| c.parent_id.as_ref()),
+            None
+        );
+        assert!(
+            meta.collections
+                .iter()
+                .find(|c| c.id == col_b)
+                .is_some_and(|c| c.is_expanded)
+        );
+
+        // 9. SQLite itself rejects moving request or collection to a nonexistent collection (FK).
+        let mut s2_mut = s2;
+        assert!(
+            s2_mut
+                .move_request(&req_id, Some(&CollectionId("ghost".into())))
+                .is_err()
+        );
+        assert!(
+            s2_mut
+                .move_collection(&col_a, Some(&CollectionId("ghost".into())))
+                .is_err()
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

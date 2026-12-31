@@ -122,6 +122,10 @@ impl CurlForgeApp {
     /// Последовательно закрывает ТОЛЬКО самый верхний временный элемент на `Escape`.
     /// Никогда не закрывает главное окно, не подтверждает удаление и не отменяет HTTP-запрос.
     pub(super) fn handle_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        // 0. Активное перетаскивание в дереве запросов.
+        if self.cancel_tree_drag(window, cx) {
+            return true;
+        }
         // 1. Оверлей быстрого поиска / палитры команд.
         if self.overlay.is_some() {
             self.close_overlay(window, cx);

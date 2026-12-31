@@ -20,7 +20,7 @@ Not yet implemented (out of scope for MVP):
   - Switching layouts preserves existing editors, selections, and Undo history.
 - **Collections & requests (left panel):**
   - Create root collections, nested subfolders, and requests inside collections or at root.
-  - Rename, duplicate (copies template, variables, profiles, and creates independent keyring entries), move via context menu (with cycle prevention), and delete (non-empty collections show confirmation with subfolder and request counts).
+  - Rename, duplicate (copies template, variables, profiles, and creates independent keyring entries), move via context menu (`Move to…`) or native Drag & Drop (including a Root drop bar, 600 ms hover auto-expand for collapsed collections, edge auto-scroll, `Escape` cancel, cycle and missing-target prevention), and delete (non-empty collections show confirmation with subfolder and request counts).
   - Expand/collapse collections (persisted) and live search across saved request names using a virtualized `uniform_list`.
   - First launch shows an empty workspace with no auto-created demo requests.
 - **Variable profiles (right panel):**
